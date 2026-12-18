@@ -1,0 +1,6 @@
+{
+  "name": "SAKHI 2.0 — Your Safety, Your Strength",
+  "description": "Women's personal safety ecosystem combining wearable hardware integration, instant SOS dispatch, live GPS tracking, trusted contact alerts, and real-time response monitoring.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
