@@ -2,6 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { onAuthStateChanged } from 'firebase/auth';
 import { io, type Socket } from 'socket.io-client';
 import { apiFetch, auth, logOutFirebase, signInWithGoogle } from '../lib/firebase.ts';
+import {
+  playSosVoiceAlert,
+  stopSosVoiceAlert,
+  subscribeSosAudioState,
+} from '../lib/sos-audio.ts';
 
 export interface AuthUser {
   id: number;
@@ -124,6 +129,8 @@ interface AuthContextValue {
   loading: boolean;
   dashboard: DashboardData | null;
   socketConnected: boolean;
+  voiceAlertPlaying: boolean;
+  stopVoiceAlert: () => void;
   refreshSession: () => Promise<void>;
   refreshDashboard: () => Promise<void>;
   loginWithGoogle: () => Promise<AuthUser>;
@@ -137,14 +144,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [socketConnected, setSocketConnected] = useState(false);
+  const [voiceAlertPlaying, setVoiceAlertPlaying] = useState(false);
   const socketRef = useRef<Socket | null>(null);
+
+  useEffect(() => subscribeSosAudioState(setVoiceAlertPlaying), []);
+
+  const stopVoiceAlert = useCallback(() => {
+    stopSosVoiceAlert();
+  }, []);
 
   const refreshDashboard = useCallback(async () => {
     try {
       const res = await apiFetch('/api/dashboard');
       if (res.ok) {
-        const data = (await res.json()) as DashboardData;
-        setDashboard(data);
+        setDashboard((await res.json()) as DashboardData);
       }
     } catch (error) {
       console.error('Failed to refresh dashboard:', error);
@@ -180,59 +193,54 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, [refreshSession]);
 
-  // Socket.IO connection bound to authenticated user
   useEffect(() => {
     if (!user) {
-      if (socketRef.current) {
-        socketRef.current.disconnect();
-        socketRef.current = null;
-      }
+      socketRef.current?.disconnect();
+      socketRef.current = null;
       setSocketConnected(false);
       return;
     }
 
     let cancelled = false;
-
     async function connectSocket() {
       let token: string | undefined;
       if (auth.currentUser) {
         token = await auth.currentUser.getIdToken();
       }
       if (cancelled) return;
-
-      const s = io({
-        auth: token ? { token } : undefined,
-        withCredentials: true,
-      });
-
+      const s = io({ auth: token ? { token } : undefined, withCredentials: true });
       s.on('connect', () => setSocketConnected(true));
       s.on('disconnect', () => setSocketConnected(false));
-
-      const refreshEvents = [
-        'sos:activated',
-        'sos:resolved',
-        'sos:status_updated',
-        'sos:location_updated',
-        'device:updated',
-        'location:updated',
-      ];
-      for (const evt of refreshEvents) {
-        s.on(evt, () => {
-          void refreshDashboard();
+      s.on('sos:activated', (incident?: { isTest?: boolean; incidentCode?: string }) => {
+        void playSosVoiceAlert({
+          isTest: Boolean(incident?.isTest),
+          incidentCode: incident?.incidentCode,
+          skipIfRecentlyStarted: true,
         });
+        void refreshDashboard();
+      });
+      s.on('admin:sos_activated', (incident?: { isTest?: boolean; incidentCode?: string }) => {
+        void playSosVoiceAlert({
+          isTest: Boolean(incident?.isTest),
+          incidentCode: incident?.incidentCode,
+          skipIfRecentlyStarted: true,
+        });
+        void refreshDashboard();
+      });
+      s.on('sos:resolved', () => {
+        stopSosVoiceAlert();
+        void refreshDashboard();
+      });
+      for (const evt of ['sos:status_updated', 'sos:location_updated', 'device:updated', 'location:updated']) {
+        s.on(evt, () => void refreshDashboard());
       }
-
       socketRef.current = s;
     }
-
     void connectSocket();
-
     return () => {
       cancelled = true;
-      if (socketRef.current) {
-        socketRef.current.disconnect();
-        socketRef.current = null;
-      }
+      socketRef.current?.disconnect();
+      socketRef.current = null;
     };
   }, [user?.id, refreshDashboard]);
 
@@ -249,9 +257,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       credentials: 'include',
       body: JSON.stringify({}),
     });
-    if (!res.ok) {
-      throw new Error('Unable to synchronize Google account.');
-    }
+    if (!res.ok) throw new Error('Unable to synchronize Google account.');
     const data = (await res.json()) as { user: AuthUser };
     setUser(data.user);
     await refreshDashboard();
@@ -260,14 +266,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-        credentials: 'include',
-      });
-      if (auth.currentUser) {
-        await logOutFirebase();
-      }
+      await fetch('/api/auth/logout', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include' });
+      if (auth.currentUser) await logOutFirebase();
     } finally {
       setUser(null);
       setDashboard(null);
@@ -275,18 +275,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider
-      value={{
-        user,
-        loading,
-        dashboard,
-        socketConnected,
-        refreshSession,
-        refreshDashboard,
-        loginWithGoogle,
-        logout,
-      }}
-    >
+    <AuthContext.Provider value={{ user, loading, dashboard, socketConnected, voiceAlertPlaying, stopVoiceAlert, refreshSession, refreshDashboard, loginWithGoogle, logout }}>
       {children}
     </AuthContext.Provider>
   );

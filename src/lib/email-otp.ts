@@ -17,11 +17,10 @@ interface ChallengeRuntimeState {
   used: boolean;
 }
 
-const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_TTL_MS = 10 * 60 * 1000;
+const RESEND_COOLDOWN_MS = 60 * 1000;
 const MAX_VERIFY_ATTEMPTS = 5;
 
-// In-memory HMAC signing secret fallback if OTP_SIGNING_SECRET / SESSION_SECRET is unset
 const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32);
 
 function getSigningSecret(): Buffer | string {
@@ -29,17 +28,14 @@ function getSigningSecret(): Buffer | string {
   return configured && configured.length >= 16 ? configured : EPHEMERAL_SIGNING_KEY;
 }
 
-// Track active challenge nonces and resend cooldowns in memory (never store OTPs in DB)
 const challengeStates = new Map<string, ChallengeRuntimeState>();
 const sendCooldowns = new Map<string, number>();
 
 function pruneExpiredState() {
   const now = Date.now();
   for (const [nonce, state] of challengeStates.entries()) {
-    if (state.exp <= now || state.used) {
-      if (state.exp <= now) {
-        challengeStates.delete(nonce);
-      }
+    if (state.exp <= now) {
+      challengeStates.delete(nonce);
     }
   }
   for (const [key, until] of sendCooldowns.entries()) {
@@ -81,11 +77,7 @@ function signPayload(encodedPayload: string): string {
     .digest('base64url');
 }
 
-export function createEmailOtpChallenge(email: string, purpose: EmailOtpPurpose): {
-  otp: string;
-  challengeToken: string;
-  expiresInSeconds: number;
-} {
+export function createEmailOtpChallenge(email: string, purpose: EmailOtpPurpose) {
   pruneExpiredState();
   const normalizedEmail = email.trim().toLowerCase();
   const otp = String(crypto.randomInt(100000, 1000000));
@@ -101,8 +93,7 @@ export function createEmailOtpChallenge(email: string, purpose: EmailOtpPurpose)
   };
 
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = signPayload(encoded);
-  const challengeToken = `${encoded}.${sig}`;
+  const challengeToken = `${encoded}.${signPayload(encoded)}`;
 
   challengeStates.set(nonce, { exp, attempts: 0, used: false });
   sendCooldowns.set(`${purpose}:${normalizedEmail}`, Date.now() + RESEND_COOLDOWN_MS);
@@ -153,10 +144,7 @@ export function verifyEmailOtpChallenge(params: {
   const providedBuf = Buffer.from(providedSig, 'utf8');
   const expectedBuf = Buffer.from(expectedSig, 'utf8');
 
-  if (
-    providedBuf.length !== expectedBuf.length ||
-    !crypto.timingSafeEqual(providedBuf, expectedBuf)
-  ) {
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
     return { valid: false, reason: 'Invalid verification session. Request a new code.' };
   }
 
@@ -184,20 +172,14 @@ export function verifyEmailOtpChallenge(params: {
     return { valid: false, reason: 'This verification code has already been used.' };
   }
   if (state.attempts >= MAX_VERIFY_ATTEMPTS) {
-    return {
-      valid: false,
-      reason: 'Too many incorrect attempts. Please request a new verification code.',
-    };
+    return { valid: false, reason: 'Too many incorrect attempts. Please request a new code.' };
   }
 
   const candidateHash = computeOtpDigest(payload.nonce, params.purpose, normalizedEmail, trimmedOtp);
   const candidateBuf = Buffer.from(candidateHash, 'hex');
   const storedBuf = Buffer.from(payload.otpHash, 'hex');
 
-  if (
-    candidateBuf.length !== storedBuf.length ||
-    !crypto.timingSafeEqual(candidateBuf, storedBuf)
-  ) {
+  if (candidateBuf.length !== storedBuf.length || !crypto.timingSafeEqual(candidateBuf, storedBuf)) {
     state.attempts += 1;
     const remaining = Math.max(0, MAX_VERIFY_ATTEMPTS - state.attempts);
     return {
@@ -205,7 +187,7 @@ export function verifyEmailOtpChallenge(params: {
       reason:
         remaining > 0
           ? `Incorrect verification code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
-          : 'Too many incorrect attempts. Please request a new verification code.',
+          : 'Too many incorrect attempts. Please request a new code.',
     };
   }
 
@@ -224,11 +206,8 @@ export async function sendVerificationEmailOtp(params: {
     params.purpose === 'login'
       ? `Your SAKHI 2.0 Sign-In Code: ${params.otp}`
       : `Verify Your SAKHI 2.0 Email: ${params.otp}`;
-
   const headline =
-    params.purpose === 'login'
-      ? 'Sign-In Verification Code'
-      : 'Email Address Verification';
+    params.purpose === 'login' ? 'Sign-In Verification Code' : 'Email Address Verification';
   const subtitle =
     params.purpose === 'login'
       ? 'Use the 6-digit code below to sign in to your SAKHI 2.0 safety account.'
@@ -242,29 +221,19 @@ export async function sendVerificationEmailOtp(params: {
     `Verification Code: ${params.otp}`,
     'This code expires in 10 minutes and can only be used once.',
     '',
-    'If you did not request this code, you can safely ignore this message.',
-    '',
     'SAKHI 2.0 — Your Safety, Your Strength',
   ].join('\n');
 
   const htmlBody = `
     <div style="background:#121316;color:#ffffff;font-family:Arial,Helvetica,sans-serif;padding:32px 20px;">
       <div style="max-width:480px;margin:0 auto;background:#16181D;border:1px solid #272A30;border-radius:12px;padding:28px;">
-        <div style="font-size:12px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#EF4444;">
-          SAKHI 2.0
-        </div>
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#EF4444;">SAKHI 2.0</div>
         <h1 style="margin:10px 0 8px;font-size:20px;color:#FFFFFF;">${headline}</h1>
-        <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#C8CDD4;">
-          Hello ${safeName},<br/><br/>${subtitle}
-        </p>
+        <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#C8CDD4;">Hello ${safeName},<br/><br/>${subtitle}</p>
         <div style="background:#121316;border:1px solid #323640;border-radius:8px;padding:16px;text-align:center;margin-bottom:20px;">
-          <div style="font-size:28px;font-weight:700;letter-spacing:0.25em;font-family:monospace;color:#FFFFFF;">
-            ${params.otp}
-          </div>
+          <div style="font-size:28px;font-weight:700;letter-spacing:0.25em;font-family:monospace;color:#FFFFFF;">${params.otp}</div>
         </div>
-        <p style="margin:0;font-size:12px;line-height:1.5;color:#9AA1AD;">
-          This code expires in 10 minutes and can only be used once. If you did not request it, ignore this email.
-        </p>
+        <p style="margin:0;font-size:12px;line-height:1.5;color:#9AA1AD;">This code expires in 10 minutes and can only be used once.</p>
       </div>
     </div>
   `;
@@ -287,8 +256,7 @@ export async function sendVerificationEmailOtp(params: {
       }),
     });
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Email delivery via Resend failed (${res.status}): ${errText || 'Unknown error'}`);
+      throw new Error(`Email delivery via Resend failed (${res.status})`);
     }
     return { provider: 'resend' };
   }
@@ -307,10 +275,7 @@ export async function sendVerificationEmailOtp(params: {
     host: smtpHost,
     port: Number.isFinite(smtpPort) ? smtpPort : 587,
     secure: smtpPort === 465,
-    auth: {
-      user: smtpUser,
-      pass: smtpPass,
-    },
+    auth: { user: smtpUser, pass: smtpPass },
   });
 
   await transporter.sendMail({

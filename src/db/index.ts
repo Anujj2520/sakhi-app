@@ -2,27 +2,29 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
-declare global {
-  var _postgresPool: Pool | undefined;
-}
+let cachedPool: Pool | null = null;
+let cachedDb: ReturnType<typeof drizzle<typeof schema>> | null = null;
 
-export const createPool = () => {
-  if (!global._postgresPool) {
-    global._postgresPool = new Pool({
+function getPool(): Pool {
+  if (!cachedPool) {
+    cachedPool = new Pool({
       host: process.env['SQL_HOST'],
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
       max: 10,
-      connectionTimeoutMillis: 15000,
-    });
-
-    global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+      idleTimeoutMillis: 30000,
     });
   }
-  return global._postgresPool;
-};
+  return cachedPool;
+}
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+export const db = new Proxy({} as ReturnType<typeof drizzle<typeof schema>>, {
+  get(_target, prop) {
+    if (!cachedDb) {
+      cachedDb = drizzle(getPool(), { schema });
+    }
+    const val = (cachedDb as unknown as Record<PropertyKey, unknown>)[prop];
+    return typeof val === 'function' ? val.bind(cachedDb) : val;
+  },
+});

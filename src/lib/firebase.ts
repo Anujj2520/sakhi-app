@@ -1,6 +1,6 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
-  ConfirmationResult,
+  type ConfirmationResult,
   GoogleAuthProvider,
   RecaptchaVerifier,
   getAuth,

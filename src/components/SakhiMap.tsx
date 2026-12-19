@@ -1,211 +1,105 @@
-import { useCallback, useEffect, useState } from 'react';
-import {
-  APIProvider,
-  AdvancedMarker,
-  InfoWindow,
-  Map as GoogleMap,
-  Pin,
-  useAdvancedMarkerRef,
-  useMapsLibrary,
-} from '@vis.gl/react-google-maps';
-import { ExternalLink, MapPin } from 'lucide-react';
+import { ExternalLink, MapPin, Navigation } from 'lucide-react';
 
-export interface NearbyServicePlace {
-  id: string;
-  name: string;
-  address: string;
+interface MapPoint {
   lat: number;
   lng: number;
-  googleMapsUri?: string;
-  category: 'police' | 'hospital';
+  label?: string;
 }
 
 interface SakhiMapProps {
-  center: { lat: number; lng: number };
-  userLabel?: string;
-  nearbyType?: 'police' | 'hospital' | 'none';
-  onNearbyLoaded?: (places: NearbyServicePlace[]) => void;
-  heightClassName?: string;
-}
-
-const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
-
-function NearbyPlacesFetcher({
-  centerLat,
-  centerLng,
-  nearbyType,
-  onLoaded,
-  onSelectPlace,
-  selectedPlace,
-}: {
-  centerLat: number;
-  centerLng: number;
-  nearbyType: 'police' | 'hospital' | 'none';
-  onLoaded?: (places: NearbyServicePlace[]) => void;
-  onSelectPlace: (p: NearbyServicePlace | null) => void;
-  selectedPlace: NearbyServicePlace | null;
-}) {
-  const placesLib = useMapsLibrary('places');
-  const [places, setPlaces] = useState<NearbyServicePlace[]>([]);
-  const [markerRef, anchorMarker] = useAdvancedMarkerRef();
-
-  useEffect(() => {
-    if (!placesLib || nearbyType === 'none') {
-      setPlaces([]);
-      onLoaded?.([]);
-      return;
-    }
-
-    const targetType: 'police' | 'hospital' = nearbyType;
-    let cancelled = false;
-    async function search() {
-      try {
-        const { places: results } = await placesLib!.Place.searchNearby({
-          fields: ['id', 'displayName', 'location', 'formattedAddress', 'googleMapsURI'],
-          locationRestriction: {
-            center: { lat: centerLat, lng: centerLng },
-            radius: 5000,
-          },
-          includedPrimaryTypes: [targetType],
-          maxResultCount: 8,
-        });
-
-        if (cancelled) return;
-        interface NearbyPlaceResult {
-          id: string;
-          displayName?: string | null;
-          formattedAddress?: string | null;
-          googleMapsURI?: string | null;
-          location?: { lat: () => number; lng: () => number } | null;
-        }
-        const mapped: NearbyServicePlace[] = ((results as NearbyPlaceResult[] | undefined) || [])
-          .filter((p) => Boolean(p.location))
-          .map((p) => ({
-            id: p.id,
-            name: p.displayName || 'Emergency Service',
-            address: p.formattedAddress || 'Address unavailable',
-            lat: p.location!.lat(),
-            lng: p.location!.lng(),
-            googleMapsUri: p.googleMapsURI || undefined,
-            category: targetType,
-          }));
-
-        setPlaces(mapped);
-        onLoaded?.(mapped);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429') || msg.includes('OVER_QUERY_LIMIT')) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        }
-        if (!cancelled) {
-          setPlaces([]);
-          onLoaded?.([]);
-        }
-      }
-    }
-
-    void search();
-    return () => {
-      cancelled = true;
-    };
-  }, [placesLib, centerLat, centerLng, nearbyType]);
-
-  return (
-    <>
-      {places.map((p) => (
-        <AdvancedMarker
-          key={p.id}
-          position={{ lat: p.lat, lng: p.lng }}
-          title={p.name}
-          ref={selectedPlace?.id === p.id ? markerRef : undefined}
-          onClick={() => onSelectPlace(p)}
-        >
-          <Pin
-            background={p.category === 'police' ? '#27272A' : '#DC2626'}
-            borderColor="#E1E4E8"
-            glyphColor="#FFFFFF"
-            scale={0.95}
-          />
-        </AdvancedMarker>
-      ))}
-      {selectedPlace && anchorMarker && (
-        <InfoWindow anchor={anchorMarker} onCloseClick={() => onSelectPlace(null)}>
-          <div className="max-w-xs p-1 text-[#121316]">
-            <p className="text-sm font-semibold">{selectedPlace.name}</p>
-            <p className="mt-1 text-xs text-neutral-700">{selectedPlace.address}</p>
-            {selectedPlace.googleMapsUri && (
-              <a
-                href={selectedPlace.googleMapsUri}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[#DC2626] underline"
-              >
-                <span>Open in Google Maps</span>
-                <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
-          </div>
-        </InfoWindow>
-      )}
-    </>
-  );
+  center: MapPoint;
+  trail?: MapPoint[];
+  heightClass?: string;
+  isEmergency?: boolean;
 }
 
 export function SakhiMap({
   center,
-  userLabel = 'Your Current Position',
-  nearbyType = 'none',
-  onNearbyLoaded,
-  heightClassName = 'h-[420px]',
+  trail = [],
+  heightClass = 'h-72',
+  isEmergency = false,
 }: SakhiMapProps) {
-  const [selectedPlace, setSelectedPlace] = useState<NearbyServicePlace | null>(null);
+  const latStr = center.lat.toFixed(5);
+  const lngStr = center.lng.toFixed(5);
+  const externalMapUrl = `https://www.google.com/maps/search/?api=1&query=${center.lat},${center.lng}`;
 
-  const handleSelect = useCallback((p: NearbyServicePlace | null) => {
-    setSelectedPlace(p);
-  }, []);
+  // Normalize trail points into an inline tactical SVG grid (monochrome charcoal/silver/signal red)
+  const points = trail.length > 0 ? trail : [center];
+  const lats = points.map((p) => p.lat);
+  const lngs = points.map((p) => p.lng);
+  const minLat = Math.min(...lats, center.lat) - 0.008;
+  const maxLat = Math.max(...lats, center.lat) + 0.008;
+  const minLng = Math.min(...lngs, center.lng) - 0.008;
+  const maxLng = Math.max(...lngs, center.lng) + 0.008;
 
-  if (!MAPS_API_KEY) {
-    return (
-      <div
-        className={`${heightClassName} flex w-full flex-col items-center justify-center rounded-xl border border-[#2A2D34] bg-[#181A1F] p-6 text-center`}
-      >
-        <MapPin className="h-8 w-8 text-[#DC2626]" />
-        <p className="mt-3 text-sm font-semibold text-white">Google Maps Key Pending</p>
-        <p className="mt-1 max-w-md text-xs text-[#9AA1AD]">
-          Configure <span className="font-mono">VITE_GOOGLE_MAPS_API_KEY</span> to render the live map. Coordinates:{' '}
-          <span className="font-mono tabular-nums">
-            {center.lat.toFixed(5)}, {center.lng.toFixed(5)}
-          </span>
-        </p>
-      </div>
-    );
-  }
+  const project = (pt: MapPoint) => {
+    const x = 60 + ((pt.lng - minLng) / Math.max(0.0001, maxLng - minLng)) * 480;
+    const y = 220 - ((pt.lat - minLat) / Math.max(0.0001, maxLat - minLat)) * 180;
+    return { x, y };
+  };
+
+  const projectedTrail = points.map(project);
+  const current = project(center);
+  const pathD = projectedTrail
+    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(' ');
 
   return (
-    <div className={`${heightClassName} w-full overflow-hidden rounded-xl border border-[#2A2D34] bg-[#181A1F]`}>
-      <APIProvider apiKey={MAPS_API_KEY} libraries={['places', 'marker']}>
-        <GoogleMap
-          mapId="DEMO_MAP_ID"
-          center={center}
-          defaultZoom={14}
-          gestureHandling="greedy"
-          disableDefaultUI={false}
-          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-          style={{ width: '100%', height: '100%' }}
+    <div className={`relative w-full overflow-hidden rounded-xl border border-[#272A30] bg-[#0D0E10] ${heightClass}`}>
+      <svg
+        viewBox="0 0 600 260"
+        preserveAspectRatio="xMidYMid slice"
+        className="h-full w-full"
+        aria-label="Live location tactical coordinate view"
+      >
+        <defs>
+          <pattern id="sakhiGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1E2128" strokeWidth="1" />
+          </pattern>
+        </defs>
+        <rect width="600" height="260" fill="#0D0E10" />
+        <rect width="600" height="260" fill="url(#sakhiGrid)" />
+
+        {/* Radar rings centered on live pin */}
+        <circle cx={current.x} cy={current.y} r="76" fill="none" stroke="#272A30" strokeWidth="1" strokeDasharray="4 4" />
+        <circle cx={current.x} cy={current.y} r="44" fill="none" stroke={isEmergency ? 'rgba(220,38,38,0.4)' : '#2F333D'} strokeWidth="1" />
+
+        {/* Breadcrumb trail */}
+        {projectedTrail.length > 1 && (
+          <path d={pathD} fill="none" stroke={isEmergency ? '#EF4444' : '#C8CDD4'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" opacity="0.85" />
+        )}
+
+        {projectedTrail.map((p, i) => (
+          <circle key={i} cx={p.x} cy={p.y} r="3" fill="#9AA1AD" opacity="0.7" />
+        ))}
+
+        {/* Current position marker */}
+        <circle cx={current.x} cy={current.y} r="14" fill={isEmergency ? 'rgba(220,38,38,0.28)' : 'rgba(200,205,212,0.18)'} />
+        <circle cx={current.x} cy={current.y} r="6" fill={isEmergency ? '#DC2626' : '#FFFFFF'} stroke="#0D0E10" strokeWidth="2" />
+      </svg>
+
+      {/* Overlay metadata bar */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#24272E] bg-[#121316]/90 px-4 py-2.5 text-xs backdrop-blur">
+        <div className="flex items-center gap-2 text-[#C8CDD4]">
+          <MapPin className={`h-3.5 w-3.5 ${isEmergency ? 'text-[#EF4444]' : 'text-white'}`} />
+          <span className="truncate font-mono tabular-nums text-white">
+            {latStr}, {lngStr}
+          </span>
+          {center.label && (
+            <span className="hidden truncate text-[#9AA1AD] sm:inline">· {center.label}</span>
+          )}
+        </div>
+        <a
+          href={externalMapUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="pointer-events-auto inline-flex items-center gap-1 font-medium text-[#E1E4E8] hover:text-white"
         >
-          <AdvancedMarker position={center} title={userLabel}>
-            <Pin background="#DC2626" borderColor="#FFFFFF" glyphColor="#FFFFFF" scale={1.15} />
-          </AdvancedMarker>
-          <NearbyPlacesFetcher
-            centerLat={center.lat}
-            centerLng={center.lng}
-            nearbyType={nearbyType}
-            onLoaded={onNearbyLoaded}
-            onSelectPlace={handleSelect}
-            selectedPlace={selectedPlace}
-          />
-        </GoogleMap>
-      </APIProvider>
+          <Navigation className="h-3 w-3" />
+          <span>Open in Maps</span>
+          <ExternalLink className="h-3 w-3" />
+        </a>
+      </div>
     </div>
   );
 }

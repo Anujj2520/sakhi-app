@@ -34,8 +34,7 @@ export function hashSessionToken(rawToken: string): string {
 
 export function parseCookie(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
-  const parts = cookieHeader.split(';');
-  for (const part of parts) {
+  for (const part of cookieHeader.split(';')) {
     const [k, ...rest] = part.trim().split('=');
     if (k === name) {
       return decodeURIComponent(rest.join('='));
@@ -58,7 +57,7 @@ export async function syncFirebaseUserToDb(params: {
   if (existingByUid.length > 0) {
     const existing = existingByUid[0];
     const shouldPromote = isInitialAdmin && existing.role !== 'admin';
-    const updated = await db
+    const [updated] = await db
       .update(users)
       .set({
         email: params.email ? normalizedEmail : existing.email,
@@ -84,11 +83,9 @@ export async function syncFirebaseUserToDb(params: {
         })
         .onConflictDoNothing();
     }
-
-    return updated[0];
+    return updated;
   }
 
-  // Check if an account already exists with this email (e.g. email/password signup followed by Google sign-in)
   if (params.email) {
     const existingByEmail = await db
       .select()
@@ -97,7 +94,7 @@ export async function syncFirebaseUserToDb(params: {
       .limit(1);
     if (existingByEmail.length > 0) {
       const existing = existingByEmail[0];
-      const updated = await db
+      const [updated] = await db
         .update(users)
         .set({
           uid: params.uid,
@@ -122,11 +119,11 @@ export async function syncFirebaseUserToDb(params: {
           })
           .onConflictDoNothing();
       }
-      return updated[0];
+      return updated;
     }
   }
 
-  const inserted = await db
+  const [created] = await db
     .insert(users)
     .values({
       uid: params.uid,
@@ -138,16 +135,8 @@ export async function syncFirebaseUserToDb(params: {
       phoneVerified: Boolean(params.phoneVerified),
       termsAcceptedAt: new Date(),
     })
-    .onConflictDoUpdate({
-      target: users.uid,
-      set: {
-        email: normalizedEmail,
-        updatedAt: new Date(),
-      },
-    })
     .returning();
 
-  const created = inserted[0];
   if (isInitialAdmin) {
     await db
       .insert(adminUsers)
@@ -168,7 +157,6 @@ export async function resolveAuthFromCredentials(
   bearerToken?: string | null,
   cookieToken?: string | null,
 ): Promise<AuthenticatedUser | null> {
-  // 1. Try Firebase ID token first
   if (bearerToken) {
     try {
       const decoded = await adminAuth.verifyIdToken(bearerToken);
@@ -179,10 +167,7 @@ export async function resolveAuthFromCredentials(
         mobileNumber: decoded.phone_number || null,
         phoneVerified: Boolean(decoded.phone_number),
       });
-
-      if (dbUser.accountStatus !== 'active') {
-        return null;
-      }
+      if (dbUser.accountStatus !== 'active') return null;
 
       const adminRows = await db
         .select()
@@ -207,14 +192,10 @@ export async function resolveAuthFromCredentials(
     }
   }
 
-  // 2. Fall back to HttpOnly session cookie (email/password sessions)
   if (cookieToken) {
     const tokenHash = hashSessionToken(cookieToken);
     const rows = await db
-      .select({
-        user: users,
-        session: userSessions,
-      })
+      .select({ user: users, session: userSessions })
       .from(userSessions)
       .innerJoin(users, eq(userSessions.userId, users.id))
       .where(
@@ -266,7 +247,6 @@ export const requireAuth = async (
         : null;
     const cookieToken = parseCookie(req.headers.cookie, SESSION_COOKIE_NAME);
 
-    // CSRF protection for cookie-authenticated mutating requests
     if (!bearerToken && cookieToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
       const origin = req.headers.origin;
       const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
@@ -286,8 +266,7 @@ export const requireAuth = async (
 
     req.authUser = user;
     next();
-  } catch (error) {
-    console.error('Authentication middleware error:', error);
+  } catch {
     res.status(401).json({ error: 'Unauthorized: Invalid session' });
   }
 };
