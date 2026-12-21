@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "SafetyUserProfile": {
+      "title": "SafetyUserProfile",
+      "description": "Non-PII root safety profile document acting as the Master Gate parent for a user's cloud-synced safety subcollections. Email and phone remain isolated outside this document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this safety profile.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown across synced safety devices.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "VoiceAlertPreference": {
+      "title": "VoiceAlertPreference",
+      "description": "Cross-device SOS alert voice note configuration. Custom recorded audio stays in local device storage and is never persisted as a base64 blob in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the parent user document.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the alert voice note auto-plays immediately on SOS."
+        },
+        "playSiren": {
+          "type": "boolean",
+          "description": "Whether a brief siren chime precedes the spoken alert voice note."
+        },
+        "repeatUntilStopped": {
+          "type": "boolean",
+          "description": "Whether the alert loops until manually stopped or SOS is resolved."
+        },
+        "language": {
+          "type": "string",
+          "description": "Spoken alert voice language mode.",
+          "enum": ["bilingual", "hi-IN", "en-IN"]
+        },
+        "customMessageEn": {
+          "type": "string",
+          "description": "English emergency alert message read aloud on SOS.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "customMessageHi": {
+          "type": "string",
+          "description": "Hindi emergency alert message read aloud on SOS.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when voice preferences were first synced."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when voice preferences were last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "enabled",
+        "playSiren",
+        "repeatUntilStopped",
+        "language",
+        "customMessageEn",
+        "customMessageHi",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SosCheckinRecord": {
+      "title": "SosCheckinRecord",
+      "description": "Lightweight cross-device SOS alert / safety check-in record. Once status reaches resolved, it is terminally locked against non-admin updates.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who triggered the record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the SOS check-in.",
+          "enum": ["active", "test", "resolved"]
+        },
+        "isTest": {
+          "type": "boolean",
+          "description": "Indicates whether this entry was triggered as a drill or voice test."
+        },
+        "note": {
+          "type": "string",
+          "description": "Short optional context note for the safety record.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the check-in was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the check-in was last updated."
+        }
+      },
+      "required": ["ownerId", "status", "isTest", "note", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-provisioned administrator role marker document. Never writable by client SDKs.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "description": "Administrative role level.",
+          "enum": ["admin", "super_admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when admin privilege was provisioned."
+        }
+      },
+      "required": ["role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Read-only admin role marker records checked by security rules for RBAC. Client writes are strictly denied."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/SafetyUserProfile" },
+      "description": "Non-PII root safety profile acting as the Master Gate parent document for per-user subcollections."
+    },
+    "/users/{userId}/voicePreferences/{prefId}": {
+      "schema": { "$ref": "#/entities/VoiceAlertPreference" },
+      "description": "Cross-device synced SOS alert voice note configuration scoped strictly to the owning verified user."
+    },
+    "/users/{userId}/sosCheckins/{checkinId}": {
+      "schema": { "$ref": "#/entities/SosCheckinRecord" },
+      "description": "Lightweight per-user SOS safety check-in and voice-test log with terminal locking on resolved records."
+    }
+  }
+}

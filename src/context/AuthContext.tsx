@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { io, type Socket } from 'socket.io-client';
-import { apiFetch, auth, logOutFirebase, signInWithGoogle } from '../lib/firebase.ts';
+import { API_BASE_URL, apiFetch, apiUrl, auth, logOutFirebase, signInWithGoogle } from '../lib/firebase.ts';
 import {
   playSosVoiceAlert,
   stopSosVoiceAlert,
@@ -208,7 +208,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         token = await auth.currentUser.getIdToken();
       }
       if (cancelled) return;
-      const s = io({ auth: token ? { token } : undefined, withCredentials: true });
+      const s = API_BASE_URL
+        ? io(API_BASE_URL, { auth: token ? { token } : undefined, withCredentials: true, transports: ['websocket', 'polling'] })
+        : io({ auth: token ? { token } : undefined, withCredentials: true });
       s.on('connect', () => setSocketConnected(true));
       s.on('disconnect', () => setSocketConnected(false));
       s.on('sos:activated', (incident?: { isTest?: boolean; incidentCode?: string }) => {
@@ -247,7 +249,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithGoogle = useCallback(async () => {
     const cred = await signInWithGoogle();
     const token = await cred.user.getIdToken();
-    const res = await fetch('/api/auth/firebase-sync', {
+    const res = await fetch(apiUrl('/api/auth/firebase-sync'), {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -266,7 +268,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include' });
+      await fetch(apiUrl('/api/auth/logout'), { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include' });
       if (auth.currentUser) await logOutFirebase();
     } finally {
       setUser(null);

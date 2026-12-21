@@ -68,6 +68,31 @@ app.use(
 );
 app.use(express.json({ limit: '1mb' }));
 
+// Allow requests from Capacitor Android APK WebView & configured APP_URL
+const allowedOrigins = new Set(
+  [
+    'https://localhost',
+    'http://localhost',
+    'http://localhost:3000',
+    'capacitor://localhost',
+    process.env['APP_URL']?.replace(/\/+$/, ''),
+  ].filter((v): v is string => Boolean(v)),
+);
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && allowedOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-device-api-key');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, max: 80, standardHeaders: true, legacyHeaders: false }));
 
@@ -954,23 +979,123 @@ app.post('/api/hardware/v1/telemetry', async (req, res) => {
     res.status(401).json({ error: 'Unrecognized device key.' });
     return;
   }
-  const parsed = z.object({ batteryLevel: z.number().int().min(0).max(100), gsmSignal: z.number().int().min(0).max(5), heartRateBpm: z.number().int().min(30).max(220).optional(), latitude: z.number().finite().optional(), longitude: z.number().finite().optional(), sosPressed: z.boolean().optional() }).safeParse(req.body);
+  const parsed = z.object({
+    batteryLevel: z.number().int().min(0).max(100),
+    gsmSignal: z.number().int().min(0).max(5),
+    heartRateBpm: z.number().int().min(30).max(220).optional(),
+    spo2Percent: z.number().int().min(50).max(100).optional(),
+    latitude: z.number().finite().min(-90).max(90).optional(),
+    longitude: z.number().finite().min(-180).max(180).optional(),
+    satellites: z.number().int().min(0).max(50).optional(),
+    motionDetected: z.boolean().optional(),
+    fallDetected: z.boolean().optional(),
+    impactG: z.number().finite().min(0).max(32).optional(),
+    sosPressed: z.boolean().optional(),
+  }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid telemetry payload.' });
     return;
   }
-  await db.update(devices).set({ batteryLevel: parsed.data.batteryLevel, gsmSignal: parsed.data.gsmSignal, heartRateBpm: parsed.data.heartRateBpm ?? dev.heartRateBpm, connectionStatus: parsed.data.sosPressed ? 'emergency_active' : parsed.data.batteryLevel < 20 ? 'low_battery' : 'connected', lastSyncedAt: new Date(), updatedAt: new Date() }).where(eq(devices.id, dev.id));
-  await db.insert(deviceTelemetry).values({ deviceId: dev.id, userId: dev.userId, batteryLevel: parsed.data.batteryLevel, gsmSignal: parsed.data.gsmSignal, heartRateBpm: parsed.data.heartRateBpm ?? null, sourceMode: 'hardware' });
-  if (parsed.data.latitude !== undefined && parsed.data.longitude !== undefined) {
-    await db.insert(locationHistory).values({ userId: dev.userId, deviceId: dev.id, latitude: parsed.data.latitude, longitude: parsed.data.longitude, source: 'hardware_gps', isEmergencyTrack: Boolean(parsed.data.sosPressed) });
+
+  const data = parsed.data;
+  const triggerSos = Boolean(data.sosPressed || data.fallDetected);
+  let alertCreated = false;
+
+  await db.update(devices).set({
+    batteryLevel: data.batteryLevel,
+    gsmSignal: data.gsmSignal,
+    heartRateBpm: data.heartRateBpm ?? dev.heartRateBpm,
+    gpsStatus: data.latitude !== undefined && data.longitude !== undefined ? 'locked' : dev.gpsStatus,
+    connectionStatus: triggerSos ? 'emergency_active' : data.batteryLevel < 20 ? 'low_battery' : 'connected',
+    lastSyncedAt: new Date(),
+    updatedAt: new Date(),
+  }).where(eq(devices.id, dev.id));
+
+  await db.insert(deviceTelemetry).values({
+    deviceId: dev.id,
+    userId: dev.userId,
+    batteryLevel: data.batteryLevel,
+    gsmSignal: data.gsmSignal,
+    heartRateBpm: data.heartRateBpm ?? null,
+    sourceMode: 'hardware',
+  });
+
+  if (data.latitude !== undefined && data.longitude !== undefined) {
+    await db.insert(locationHistory).values({
+      userId: dev.userId,
+      deviceId: dev.id,
+      latitude: data.latitude,
+      longitude: data.longitude,
+      addressLabel: data.satellites ? `NEO-6M GPS (${data.satellites} sats)` : 'NEO-6M Hardware GPS',
+      source: 'hardware_gps',
+      isEmergencyTrack: triggerSos,
+    });
   }
-  if (parsed.data.sosPressed) {
-    const sosResult = await triggerSosIncident({ userId: dev.userId, deviceId: dev.id, triggerSource: 'wearable_hardware', isTest: false, latitude: parsed.data.latitude ?? null, longitude: parsed.data.longitude ?? null });
+
+  if (data.heartRateBpm !== undefined) {
+    const abnormalHr = data.heartRateBpm > 110 || data.heartRateBpm < 50;
+    const lowSpo2 = data.spo2Percent !== undefined && data.spo2Percent < 94;
+    const isAbnormal = abnormalHr || lowSpo2;
+    const reasonParts: string[] = [];
+    if (data.heartRateBpm > 110) reasonParts.push(`Elevated HR (${data.heartRateBpm} BPM)`);
+    if (data.heartRateBpm < 50) reasonParts.push(`Low HR (${data.heartRateBpm} BPM)`);
+    if (lowSpo2) reasonParts.push(`Low SpO2 (${data.spo2Percent}%)`);
+
+    await db.insert(healthReadings).values({
+      userId: dev.userId,
+      deviceId: dev.id,
+      heartRateBpm: data.heartRateBpm,
+      isAbnormal,
+      abnormalityReason: reasonParts.length > 0 ? reasonParts.join(' · ') : null,
+      source: 'max30100',
+    });
+
+    if (isAbnormal) {
+      await db.insert(alerts).values({
+        alertCode: `HLT-${Date.now().toString(36).toUpperCase()}`,
+        userId: dev.userId,
+        deviceId: dev.id,
+        category: 'health',
+        severity: 'high',
+        title: 'Abnormal Vitals from MAX30100',
+        description: reasonParts.join(' · '),
+        status: 'unread',
+      });
+      alertCreated = true;
+    }
+  }
+
+  if (data.fallDetected) {
+    await db.insert(alerts).values({
+      alertCode: `FALL-${Date.now().toString(36).toUpperCase()}`,
+      userId: dev.userId,
+      deviceId: dev.id,
+      category: 'sos',
+      severity: 'critical',
+      title: 'MPU6050 Fall / Impact Detected',
+      description: data.impactG !== undefined
+        ? `Sudden impact of ${data.impactG.toFixed(2)}g detected by Sakhi motion sensor.`
+        : 'Sudden fall/impact detected by Sakhi motion sensor.',
+      status: 'unread',
+    });
+    alertCreated = true;
+  }
+
+  if (triggerSos) {
+    const sosResult = await triggerSosIncident({
+      userId: dev.userId,
+      deviceId: dev.id,
+      triggerSource: data.fallDetected ? 'wearable_fall_sensor' : 'wearable_hardware',
+      isTest: false,
+      latitude: data.latitude ?? null,
+      longitude: data.longitude ?? null,
+    });
     io.to(`user:${dev.userId}`).emit('sos:activated', sosResult.incident);
     io.to('admins').emit('admin:sos_activated', sosResult.incident);
   }
+
   io.to(`user:${dev.userId}`).emit('device:updated', { id: dev.id });
-  res.json({ ok: true });
+  res.json({ ok: true, sosTriggered: triggerSos, alertCreated, serverTime: new Date().toISOString() });
 });
 
 // ---------------- LOCATION, ALERTS & HEALTH ----------------

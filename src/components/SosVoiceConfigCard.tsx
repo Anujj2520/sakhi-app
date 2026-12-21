@@ -1,5 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Mic, Play, Square, Trash2, Volume2, VolumeX } from 'lucide-react';
+import { Cloud, CloudOff, Mic, Play, Square, Trash2, Volume2, VolumeX } from 'lucide-react';
+import {
+  type CloudVoiceAlertPreference,
+  MAX_MESSAGE_LENGTH,
+  areVoicePrefsEqual,
+  getVerifiedFirebaseUid,
+  loadCloudVoicePreferences,
+  logCloudSosCheckin,
+  sanitizeVoicePrefs,
+  saveCloudVoicePreferences,
+} from '../lib/firestore-sync.ts';
+import { auth } from '../lib/firebase.ts';
 import {
   type SosVoiceSettings,
   type VoiceAlertLanguage,
@@ -10,6 +21,8 @@ import {
   subscribeSosAudioState,
 } from '../lib/sos-audio.ts';
 
+type SyncState = 'local' | 'loading' | 'syncing' | 'synced' | 'error';
+
 export function SosVoiceConfigCard() {
   const [settings, setSettings] = useState<SosVoiceSettings>(() => loadSosVoiceSettings());
   const [playing, setPlaying] = useState(false);
@@ -17,25 +30,106 @@ export function SosVoiceConfigCard() {
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [recordError, setRecordError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [syncState, setSyncState] = useState<SyncState>('local');
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const lastSyncedRef = useRef<CloudVoiceAlertPreference | null>(null);
 
   useEffect(() => subscribeSosAudioState(setPlaying), []);
 
   useEffect(() => {
+    let cancelled = false;
+
+    async function hydrateFromCloud() {
+      await auth.authStateReady();
+      if (cancelled) return;
+      if (!getVerifiedFirebaseUid()) {
+        setSyncState('local');
+        return;
+      }
+
+      setSyncState('loading');
+      setSyncError(null);
+      try {
+        const cloud = await loadCloudVoicePreferences();
+        if (cancelled) return;
+        if (cloud) {
+          lastSyncedRef.current = cloud;
+          setSettings((prev) => {
+            const merged: SosVoiceSettings = { ...prev, ...cloud };
+            saveSosVoiceSettings(merged);
+            return merged;
+          });
+          setSyncState('synced');
+        } else {
+          setSyncState('synced');
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setSyncState('error');
+        setSyncError(
+          err instanceof Error && err.message.includes('Quota exceeded')
+            ? 'Daily cloud sync quota reached. Changes remain saved locally.'
+            : 'Unable to load cloud voice settings. Using local settings.',
+        );
+      }
+    }
+
+    void hydrateFromCloud();
+
     return () => {
+      cancelled = true;
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
       streamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
-  function update(patch: Partial<SosVoiceSettings>) {
+  function scheduleCloudSync(next: SosVoiceSettings) {
+    if (!getVerifiedFirebaseUid()) return;
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+    }
+
+    const candidate = sanitizeVoicePrefs(next);
+    if (lastSyncedRef.current && areVoicePrefsEqual(lastSyncedRef.current, candidate)) {
+      return;
+    }
+
+    syncTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        setSyncState('syncing');
+        setSyncError(null);
+        try {
+          const saved = await saveCloudVoicePreferences(next);
+          if (saved) {
+            lastSyncedRef.current = saved;
+            setSyncState('synced');
+          }
+        } catch (err) {
+          setSyncState('error');
+          setSyncError(
+            err instanceof Error && err.message.includes('Quota exceeded')
+              ? 'Daily cloud sync quota reached. Changes remain saved on this device.'
+              : 'Could not sync voice alert settings right now.',
+          );
+        }
+      })();
+    }, 1200);
+  }
+
+  function update(patch: Partial<SosVoiceSettings>, syncable = true) {
     setSettings((prev) => {
       const next = { ...prev, ...patch };
       saveSosVoiceSettings(next);
+      if (syncable) {
+        scheduleCloudSync(next);
+      }
       return next;
     });
     setSavedNotice(true);
@@ -64,7 +158,8 @@ export function SosVoiceConfigCard() {
         const reader = new FileReader();
         reader.onloadend = () => {
           if (typeof reader.result === 'string') {
-            update({ recordedAudioDataUrl: reader.result, source: 'recorded' });
+            // Keep recorded audio strictly in localStorage; never store base64 blobs in Firestore.
+            update({ recordedAudioDataUrl: reader.result, source: 'recorded' }, false);
           }
         };
         reader.readAsDataURL(blob);
@@ -108,6 +203,16 @@ export function SosVoiceConfigCard() {
       loopOverride: false,
       settingsOverride: settings,
     });
+
+    if (getVerifiedFirebaseUid()) {
+      void logCloudSosCheckin({
+        id: `test_${Date.now()}`,
+        isTest: true,
+        note: `Voice alert test (${settings.language})`,
+      }).catch(() => {
+        // Non-blocking audit log
+      });
+    }
   }
 
   return (
@@ -120,6 +225,34 @@ export function SosVoiceConfigCard() {
           </h3>
           <p className="mt-1 text-xs text-[#9AA1AD]">
             Automatically plays a spoken alert voice note (Hindi / English) or your custom recorded clip the moment SOS is triggered on the app or device.
+          </p>
+          <p className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#C8CDD4]">
+            {syncState === 'synced' && (
+              <>
+                <Cloud className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="text-emerald-400">Synced across your verified devices</span>
+              </>
+            )}
+            {(syncState === 'loading' || syncState === 'syncing') && (
+              <>
+                <Cloud className="h-3.5 w-3.5 text-[#9AA1AD]" />
+                <span className="text-[#9AA1AD]">
+                  {syncState === 'loading' ? 'Loading cloud preferences…' : 'Syncing changes…'}
+                </span>
+              </>
+            )}
+            {syncState === 'error' && (
+              <>
+                <CloudOff className="h-3.5 w-3.5 text-[#EF4444]" />
+                <span className="text-red-300">{syncError || 'Cloud sync unavailable'}</span>
+              </>
+            )}
+            {syncState === 'local' && (
+              <>
+                <CloudOff className="h-3.5 w-3.5 text-[#7A818D]" />
+                <span className="text-[#9AA1AD]">Saved on this device (sign in with verified Google account to sync)</span>
+              </>
+            )}
           </p>
         </div>
 
@@ -180,7 +313,7 @@ export function SosVoiceConfigCard() {
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => update({ source: 'tts' })}
+          onClick={() => update({ source: 'tts' }, false)}
           className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold transition-colors ${
             settings.source === 'tts'
               ? 'bg-[#262A32] text-white'
@@ -191,7 +324,7 @@ export function SosVoiceConfigCard() {
         </button>
         <button
           type="button"
-          onClick={() => update({ source: 'recorded' })}
+          onClick={() => update({ source: 'recorded' }, false)}
           className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold transition-colors ${
             settings.source === 'recorded'
               ? 'bg-[#262A32] text-white'
@@ -232,6 +365,7 @@ export function SosVoiceConfigCard() {
               Hindi Alert Message
               <textarea
                 rows={3}
+                maxLength={MAX_MESSAGE_LENGTH}
                 value={settings.customMessageHi}
                 onChange={(e) => update({ customMessageHi: e.target.value })}
                 className="mt-1.5 w-full rounded-lg border border-[#2E323A] bg-[#121316] px-3 py-2 text-xs leading-relaxed text-white focus:border-[#C8CDD4] focus:outline-none"
@@ -241,6 +375,7 @@ export function SosVoiceConfigCard() {
               English Alert Message
               <textarea
                 rows={3}
+                maxLength={MAX_MESSAGE_LENGTH}
                 value={settings.customMessageEn}
                 onChange={(e) => update({ customMessageEn: e.target.value })}
                 className="mt-1.5 w-full rounded-lg border border-[#2E323A] bg-[#121316] px-3 py-2 text-xs leading-relaxed text-white focus:border-[#C8CDD4] focus:outline-none"
@@ -274,7 +409,7 @@ export function SosVoiceConfigCard() {
             {settings.recordedAudioDataUrl && !recording && (
               <button
                 type="button"
-                onClick={() => update({ recordedAudioDataUrl: null, source: 'tts' })}
+                onClick={() => update({ recordedAudioDataUrl: null, source: 'tts' }, false)}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#343842] px-3 text-xs text-[#C8CDD4] hover:text-white"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -287,7 +422,7 @@ export function SosVoiceConfigCard() {
             <audio controls src={settings.recordedAudioDataUrl} className="w-full" />
           ) : (
             <p className="text-xs text-[#9AA1AD]">
-              No custom clip recorded yet. Press Record to save a short personal SOS voice note, or switch back to Spoken Voice Note above.
+              No custom clip recorded yet. Press Record to save a short personal SOS voice note on this device, or switch back to Spoken Voice Note above.
             </p>
           )}
 
@@ -296,7 +431,11 @@ export function SosVoiceConfigCard() {
       )}
 
       {savedNotice && (
-        <p className="text-xs text-emerald-400">Voice alert settings saved on this device.</p>
+        <p className="text-xs text-emerald-400">
+          {syncState === 'synced' || syncState === 'syncing'
+            ? 'Voice alert settings saved locally and queued for cloud sync.'
+            : 'Voice alert settings saved on this device.'}
+        </p>
       )}
     </div>
   );

@@ -4,7 +4,7 @@ import type { ConfirmationResult, RecaptchaVerifier } from 'firebase/auth';
 import { ArrowRight, CheckCircle2, Lock, Mail, Phone, ShieldCheck } from 'lucide-react';
 import { Navbar } from '../components/Navbar.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
-import { createPhoneRecaptcha, logOutFirebase, sendPhoneOtp } from '../lib/firebase.ts';
+import { apiUrl, createPhoneRecaptcha, logOutFirebase, sendPhoneOtp } from '../lib/firebase.ts';
 
 function normalizePhoneE164(raw: string): string {
   const cleaned = raw.replace(/[\s\-()]/g, '');
@@ -38,7 +38,7 @@ export function SignupPage() {
     setSubmitting(true);
     try {
       const normalizedEmail = email.trim().toLowerCase();
-      const res = await fetch('/api/auth/register', {
+      const res = await fetch(apiUrl('/api/auth/register'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         credentials: 'include',
@@ -166,7 +166,7 @@ export function OtpVerificationPage() {
     setSuccess(null);
     setSending(true);
     try {
-      const res = await fetch('/api/auth/email-otp/send', {
+      const res = await fetch(apiUrl('/api/auth/email-otp/send'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         credentials: 'include',
@@ -190,7 +190,7 @@ export function OtpVerificationPage() {
     setVerifying(true);
     setError(null);
     try {
-      const res = await fetch('/api/auth/email-otp/verify', {
+      const res = await fetch(apiUrl('/api/auth/email-otp/verify'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         credentials: 'include',
@@ -239,7 +239,7 @@ export function OtpVerificationPage() {
       const cred = await confirmation.confirm(otpCode.trim());
       const phoneIdToken = await cred.user.getIdToken();
       if (user) await logOutFirebase().catch(() => undefined);
-      const res = await fetch('/api/auth/phone-verify-sync', {
+      const res = await fetch(apiUrl('/api/auth/phone-verify-sync'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         credentials: 'include',
@@ -327,7 +327,7 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email, password }) });
+      const res = await fetch(apiUrl('/api/auth/login'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email, password }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Sign in failed.');
       await refreshSession();
@@ -358,7 +358,7 @@ export function LoginPage() {
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/auth/email-otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), purpose: 'login' }) });
+      const res = await fetch(apiUrl('/api/auth/email-otp/send'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), purpose: 'login' }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Unable to send OTP.');
       setEmailChallengeToken(data.challengeToken);
@@ -376,7 +376,7 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/auth/email-otp/verify', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), otp: emailOtp.trim(), challengeToken: emailChallengeToken, purpose: 'login' }) });
+      const res = await fetch(apiUrl('/api/auth/email-otp/verify'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), otp: emailOtp.trim(), challengeToken: emailChallengeToken, purpose: 'login' }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Invalid OTP.');
       await refreshSession();

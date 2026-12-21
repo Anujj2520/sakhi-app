@@ -12,6 +12,7 @@ import {
   Watch,
 } from 'lucide-react';
 import { Navbar } from '../components/Navbar.tsx';
+import { apiUrl } from '../lib/firebase.ts';
 
 const HERO_IMG = '/src/assets/images/sakhi_wearable_hero_1797676107761.jpg';
 const DEVICE_IMG = '/src/assets/images/sakhi_device_closeup_1797676106196.jpg';
@@ -365,7 +366,7 @@ export function ContactPage() {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/contact', {
+      const res = await fetch(apiUrl('/api/contact'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, email, organization, topic, message }),

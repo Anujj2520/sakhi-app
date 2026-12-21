@@ -1,0 +1,277 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Reusable Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'anujjaiswal2520@gmail.com'
+      );
+    }
+
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == userId;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (verbatim from firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidSafetyUserProfile(data) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVoiceAlertPreference(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'enabled',
+          'playSiren',
+          'repeatUntilStopped',
+          'language',
+          'customMessageEn',
+          'customMessageHi',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'enabled',
+          'playSiren',
+          'repeatUntilStopped',
+          'language',
+          'customMessageEn',
+          'customMessageHi',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.enabled is bool &&
+        data.playSiren is bool &&
+        data.repeatUntilStopped is bool &&
+        data.language is string && data.language in ['bilingual', 'hi-IN', 'en-IN'] &&
+        data.customMessageEn is string && data.customMessageEn.size() >= 1 && data.customMessageEn.size() <= 500 &&
+        data.customMessageHi is string && data.customMessageHi.size() >= 1 && data.customMessageHi.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSosCheckinRecord(data) {
+      return data.keys().hasAll(['ownerId', 'status', 'isTest', 'note', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'status', 'isTest', 'note', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.status is string && data.status in ['active', 'test', 'resolved'] &&
+        data.isTest is bool &&
+        data.note is string && data.note.size() >= 0 && data.note.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /admins/{adminId} (Read-only marker, never client-writable)
+    // -------------------------------------------------------------------------
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{userId} (Non-PII Master Gate parent document)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && existing().ownerId is string;
+
+      allow create: if isSignedIn() &&
+        isVerified() &&
+        isValidId(userId) &&
+        isValidSafetyUserProfile(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isVerified() &&
+        isValidId(userId) &&
+        isValidSafetyUserProfile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/voicePreferences/{prefId}
+      // -----------------------------------------------------------------------
+      match /voicePreferences/{prefId} {
+        allow get: if isValidId(userId) &&
+          isValidId(prefId) &&
+          (isOwner(userId) || isAdmin()) &&
+          (resource == null || existing().ownerId == userId);
+
+        allow list: if isVerified() &&
+          existing().ownerId == request.auth.uid &&
+          userId == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isVerified() &&
+          isValidId(userId) &&
+          isValidId(prefId) &&
+          isValidVoiceAlertPreference(incoming()) &&
+          incoming().ownerId == request.auth.uid &&
+          userId == request.auth.uid &&
+          prefId == 'default' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+
+        allow update: if isSignedIn() &&
+          isVerified() &&
+          isValidId(userId) &&
+          isValidId(prefId) &&
+          isValidVoiceAlertPreference(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'enabled',
+                'playSiren',
+                'repeatUntilStopped',
+                'language',
+                'customMessageEn',
+                'customMessageHi',
+                'updatedAt'
+              ])
+            ) ||
+            (
+              isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'enabled',
+                'playSiren',
+                'repeatUntilStopped',
+                'language',
+                'customMessageEn',
+                'customMessageHi',
+                'updatedAt'
+              ])
+            )
+          ) &&
+          hasValidParentUser(userId);
+
+        allow delete: if isValidId(userId) && isValidId(prefId) && (isOwner(userId) || isAdmin());
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/sosCheckins/{checkinId}
+      // -----------------------------------------------------------------------
+      match /sosCheckins/{checkinId} {
+        allow get: if isValidId(userId) &&
+          isValidId(checkinId) &&
+          (isOwner(userId) || isAdmin()) &&
+          (resource == null || existing().ownerId == userId);
+
+        allow list: if (isVerified() && existing().ownerId == request.auth.uid && userId == request.auth.uid) ||
+          (isAdmin() && existing().ownerId == userId);
+
+        allow create: if isSignedIn() &&
+          isVerified() &&
+          isValidId(userId) &&
+          isValidId(checkinId) &&
+          isValidSosCheckinRecord(incoming()) &&
+          incoming().ownerId == request.auth.uid &&
+          userId == request.auth.uid &&
+          (
+            (incoming().isTest == true && incoming().status == 'test') ||
+            (incoming().isTest == false && incoming().status == 'active')
+          ) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+
+        allow update: if isSignedIn() &&
+          isVerified() &&
+          isValidId(userId) &&
+          isValidId(checkinId) &&
+          isValidSosCheckinRecord(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().isTest == existing().isTest &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (
+              isOwner(userId) &&
+              existing().status != 'resolved' &&
+              (
+                (
+                  incoming().status == 'resolved' &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'updatedAt'])
+                ) ||
+                (
+                  incoming().status == existing().status &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['note', 'updatedAt'])
+                )
+              )
+            ) ||
+            (
+              isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'updatedAt'])
+            )
+          ) &&
+          hasValidParentUser(userId);
+
+        allow delete: if isValidId(userId) && isValidId(checkinId) && isAdmin();
+      }
+    }
+  }
+}

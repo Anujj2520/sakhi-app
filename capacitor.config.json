@@ -1,0 +1,20 @@
+{
+  "appId": "com.sakhi.safety",
+  "appName": "SAKHI 2.0",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "ais-pre-3gkz7rqfoufvtvkehn7u4u-935341980298.asia-southeast1.run.app",
+      "decisive-phalanx-t9z5m.firebaseapp.com",
+      "*.googleapis.com",
+      "*.firebaseio.com"
+    ]
+  },
+  "android": {
+    "backgroundColor": "#121316",
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

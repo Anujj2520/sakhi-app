@@ -359,6 +359,33 @@ export function WearablePage() {
         </form>
 
         <SosVoiceConfigCard />
+
+        <div className="space-y-4 rounded-xl border border-[#272A30] bg-[#16181D] p-6">
+          <div>
+            <h3 className="font-display text-lg font-bold text-white">Sakhi Hardware Integration Spec</h3>
+            <p className="mt-1 text-xs text-[#9AA1AD]">
+              Send live sensor packets from your ESP32 wearable to <span className="font-mono text-[#E1E4E8]">POST /api/hardware/v1/telemetry</span> with header <span className="font-mono text-[#E1E4E8]">x-device-api-key</span>.
+            </p>
+          </div>
+          <div className="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            {[
+              { name: 'ESP32 DevKit V1', detail: 'Main MCU · Wi-Fi HTTPS · SOS GPIO 4 / BOOT' },
+              { name: 'SIM800L GSM/GPRS', detail: 'UART2 (GPIO 16/17) · Signal + Offline SMS Fallback' },
+              { name: 'NEO-6M GPS', detail: 'UART1 (GPIO 26/27) · Live Lat/Lng & Satellites' },
+              { name: 'MPU6050 Motion', detail: 'I2C (GPIO 21/22) · Fall & Impact Auto-SOS (>3.2g)' },
+              { name: 'MAX30100 Vitals', detail: 'I2C (GPIO 21/22) · Heart Rate BPM & SpO2 Alerts' },
+              { name: 'Li-Po + TP4056 + Boost', detail: 'ADC Divider GPIO 35 · SIM800L 2A Dedicated Rail' },
+            ].map((mod) => (
+              <div key={mod.name} className="rounded-lg border border-[#24272E] bg-[#121316] p-3.5">
+                <p className="font-semibold text-white">{mod.name}</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#9AA1AD]">{mod.detail}</p>
+              </div>
+            ))}
+          </div>
+          <p className="text-[11px] text-[#9AA1AD]">
+            Full firmware sketch, AndroidManifest permissions, and Capacitor APK build steps are saved in <span className="font-mono text-[#E1E4E8]">SAKHI_APP_GUIDE.md</span> and <span className="font-mono text-[#E1E4E8]">hardware/sakhi_esp32_firmware/</span>.
+          </p>
+        </div>
       </div>
     </AppShell>
   );
