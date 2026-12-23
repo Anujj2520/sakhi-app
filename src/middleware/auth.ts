@@ -156,10 +156,21 @@ export async function syncFirebaseUserToDb(params: {
 export async function resolveAuthFromCredentials(
   bearerToken?: string | null,
   cookieToken?: string | null,
+  onError?: (reason: { status: number; message: string }) => void,
 ): Promise<AuthenticatedUser | null> {
   if (bearerToken) {
+    let decoded;
     try {
-      const decoded = await adminAuth.verifyIdToken(bearerToken);
+      decoded = await adminAuth.verifyIdToken(bearerToken);
+    } catch (error) {
+      const code = (error as { code?: string })?.code || 'auth/invalid-id-token';
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('Firebase ID token verification failed:', code, msg);
+      onError?.({ status: 401, message: `Google sign-in token could not be verified (${code}).` });
+      return null;
+    }
+
+    try {
       const dbUser = await syncFirebaseUserToDb({
         uid: decoded.uid,
         email: decoded.email || '',
@@ -167,7 +178,10 @@ export async function resolveAuthFromCredentials(
         mobileNumber: decoded.phone_number || null,
         phoneVerified: Boolean(decoded.phone_number),
       });
-      if (dbUser.accountStatus !== 'active') return null;
+      if (dbUser.accountStatus !== 'active') {
+        onError?.({ status: 403, message: 'Account is suspended or deactivated.' });
+        return null;
+      }
 
       const adminRows = await db
         .select()
@@ -187,7 +201,11 @@ export async function resolveAuthFromCredentials(
         phoneVerified: dbUser.phoneVerified,
         isVerified: dbUser.isVerified,
       };
-    } catch {
+    } catch (error) {
+      const code = (error as { code?: string })?.code || 'DB_ERROR';
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('Firebase user database sync failed:', code, msg);
+      onError?.({ status: 500, message: `Database sync failed (${code}). Check PostgreSQL connection.` });
       return null;
     }
   }
@@ -258,16 +276,22 @@ export const requireAuth = async (
       }
     }
 
-    const user = await resolveAuthFromCredentials(bearerToken, cookieToken);
+    let failure: { status: number; message: string } | null = null;
+    const user = await resolveAuthFromCredentials(bearerToken, cookieToken, (reason) => {
+      failure = reason;
+    });
     if (!user) {
-      res.status(401).json({ error: 'Unauthorized: Sign in required' });
+      const status = failure ? (failure as { status: number; message: string }).status : 401;
+      const message = failure ? (failure as { status: number; message: string }).message : 'Unauthorized: Sign in required';
+      res.status(status).json({ error: message });
       return;
     }
 
     req.authUser = user;
     next();
-  } catch {
-    res.status(401).json({ error: 'Unauthorized: Invalid session' });
+  } catch (error) {
+    console.error('Auth middleware error:', error);
+    res.status(500).json({ error: 'Authentication service error. Please try again.' });
   }
 };
 

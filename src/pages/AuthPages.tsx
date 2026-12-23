@@ -13,6 +13,20 @@ function normalizePhoneE164(raw: string): string {
   return `+${cleaned}`;
 }
 
+async function readJsonSafe(res: Response): Promise<{ error?: string; message?: string; challengeToken?: string; cooldownSeconds?: number; user?: { isAdmin?: boolean } }> {
+  const text = await res.text();
+  if (!text.trim()) {
+    throw new Error(
+      `Server returned an empty response (HTTP ${res.status}). Make sure the backend server is running with "npm run dev" and VITE_API_BASE_URL is set if using the Android APK.`,
+    );
+  }
+  try {
+    return JSON.parse(text) as { error?: string; message?: string; challengeToken?: string; cooldownSeconds?: number; user?: { isAdmin?: boolean } };
+  } catch {
+    throw new Error(`Unexpected server response (HTTP ${res.status}). Verify the backend API URL.`);
+  }
+}
+
 export function SignupPage() {
   const navigate = useNavigate();
   const { refreshSession, loginWithGoogle } = useAuth();
@@ -53,7 +67,7 @@ export function SignupPage() {
           termsAccepted: true,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Registration failed.');
       await refreshSession();
       navigate('/verify-otp', { state: { email: normalizedEmail, phone: normalizePhoneE164(mobileNumber), justRegistered: true, method: 'email' } });
@@ -172,11 +186,11 @@ export function OtpVerificationPage() {
         credentials: 'include',
         body: JSON.stringify({ email: email.trim().toLowerCase(), purpose: 'verify' }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Unable to send email OTP.');
-      setEmailChallengeToken(data.challengeToken);
+      setEmailChallengeToken(data.challengeToken ?? null);
       setEmailCountdown(data.cooldownSeconds || 60);
-      setSuccess(data.message);
+      setSuccess(data.message ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send email OTP.');
     } finally {
@@ -196,7 +210,7 @@ export function OtpVerificationPage() {
         credentials: 'include',
         body: JSON.stringify({ email: email.trim().toLowerCase(), otp: emailOtpCode.trim(), challengeToken: emailChallengeToken, purpose: 'verify' }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Invalid OTP.');
       await refreshSession();
       navigate(data.user?.isAdmin ? '/admin' : '/dashboard');
@@ -245,7 +259,7 @@ export function OtpVerificationPage() {
         credentials: 'include',
         body: JSON.stringify({ phoneIdToken }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Failed to save phone verification.');
       await refreshSession();
       navigate('/dashboard');
@@ -328,7 +342,7 @@ export function LoginPage() {
     setError(null);
     try {
       const res = await fetch(apiUrl('/api/auth/login'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email, password }) });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Sign in failed.');
       await refreshSession();
       navigate(data.user?.isAdmin ? '/admin' : '/dashboard');
@@ -359,10 +373,10 @@ export function LoginPage() {
     setNotice(null);
     try {
       const res = await fetch(apiUrl('/api/auth/email-otp/send'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), purpose: 'login' }) });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Unable to send OTP.');
-      setEmailChallengeToken(data.challengeToken);
-      setNotice(data.message);
+      setEmailChallengeToken(data.challengeToken ?? null);
+      setNotice(data.message ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send email OTP.');
     } finally {
@@ -377,7 +391,7 @@ export function LoginPage() {
     setError(null);
     try {
       const res = await fetch(apiUrl('/api/auth/email-otp/verify'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), otp: emailOtp.trim(), challengeToken: emailChallengeToken, purpose: 'login' }) });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Invalid OTP.');
       await refreshSession();
       navigate(data.user?.isAdmin ? '/admin' : '/dashboard');

@@ -9,7 +9,7 @@ import helmet from 'helmet';
 import { Server as SocketIOServer } from 'socket.io';
 import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from './src/db/index.ts';
+import { checkDatabaseHealth, db } from './src/db/index.ts';
 import {
   adminUsers,
   alerts,
@@ -123,23 +123,40 @@ io.on('connection', (socket) => {
   }
 });
 
-function setSessionCookie(res: express.Response, rawToken: string) {
+function isSecureRequest(req: express.Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  return req.secure || proto === 'https' || isProd;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, rawToken: string) {
+  const attrs = isSecureRequest(req)
+    ? 'Path=/; HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'Path=/; HttpOnly; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${7 * 24 * 60 * 60}`,
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; ${attrs}; Max-Age=${7 * 24 * 60 * 60}`,
   );
 }
 
-function clearSessionCookie(res: express.Response) {
+function clearSessionCookie(req: express.Request, res: express.Response) {
+  const attrs = isSecureRequest(req)
+    ? 'Path=/; HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'Path=/; HttpOnly; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
+    `${SESSION_COOKIE_NAME}=; ${attrs}; Max-Age=0`,
   );
 }
 
-// Health check
-app.get('/api/healthz', (_req, res) => {
-  res.json({ ok: true, service: 'sakhi-api' });
+// Health check (includes live PostgreSQL connectivity probe without leaking secrets)
+app.get('/api/healthz', async (_req, res) => {
+  const dbStatus = await checkDatabaseHealth();
+  res.json({
+    ok: true,
+    service: 'sakhi-api',
+    database: dbStatus.connected ? 'connected' : 'unavailable',
+    ...(dbStatus.connected ? {} : { databaseErrorCode: dbStatus.errorCode }),
+  });
 });
 
 // Public Contact Inquiry
@@ -262,7 +279,7 @@ app.post('/api/auth/register', async (req, res) => {
       expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
     });
 
-    setSessionCookie(res, rawToken);
+    setSessionCookie(req, res, rawToken);
     await writeAuditLog({
       actorUserId: createdUser.id,
       action: 'USER_REGISTERED',
@@ -298,8 +315,12 @@ app.post('/api/auth/login', async (req, res) => {
   }
   try {
     const [user] = await db.select().from(users).where(eq(users.email, parsed.data.email.toLowerCase())).limit(1);
-    if (!user || !user.passwordHash) {
-      res.status(401).json({ error: 'Invalid email or password.' });
+    if (!user) {
+      res.status(401).json({ error: 'No account found with that email. Please create an account first.' });
+      return;
+    }
+    if (!user.passwordHash) {
+      res.status(401).json({ error: 'This account was created with Google Sign-In. Please click "Sign In with Google" above.' });
       return;
     }
     if (user.accountStatus !== 'active') {
@@ -323,7 +344,7 @@ app.post('/api/auth/login', async (req, res) => {
       expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
     });
     const adminRows = await db.select().from(adminUsers).where(eq(adminUsers.userId, user.id)).limit(1);
-    setSessionCookie(res, rawToken);
+    setSessionCookie(req, res, rawToken);
     await writeAuditLog({ actorUserId: user.id, action: 'USER_LOGIN_EMAIL', resourceType: 'user', resourceId: String(user.id), ipAddress: req.ip || null });
 
     res.json({
@@ -360,7 +381,7 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
       userAgent: req.headers['user-agent'] || null,
       expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
     });
-    setSessionCookie(res, rawToken);
+    setSessionCookie(req, res, rawToken);
 
     res.json({
       user: {
@@ -524,7 +545,7 @@ app.post('/api/auth/email-otp/verify', async (req, res) => {
         userAgent: req.headers['user-agent'] || null,
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       });
-      setSessionCookie(res, rawToken);
+      setSessionCookie(req, res, rawToken);
     }
 
     await writeAuditLog({ actorUserId: updatedUser.id, action: parsed.data.purpose === 'login' ? 'USER_LOGIN_EMAIL_OTP' : 'USER_EMAIL_VERIFIED', resourceType: 'user', resourceId: String(updatedUser.id), ipAddress: req.ip || null });
@@ -563,10 +584,10 @@ app.post('/api/auth/logout', async (req, res) => {
     if (cookieToken) {
       await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.sessionTokenHash, hashSessionToken(cookieToken)));
     }
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   } catch {
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   }
 });
@@ -671,7 +692,7 @@ app.delete('/api/account', requireAuth, async (req: AuthRequest, res) => {
   try {
     await db.update(users).set({ accountStatus: 'deleted', updatedAt: new Date() }).where(eq(users.id, req.authUser!.id));
     await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.userId, req.authUser!.id));
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'Unable to delete account.' });
@@ -1219,6 +1240,18 @@ app.patch('/api/admin/inquiries/:id', requireAuth, requireAdmin, async (req: Aut
   res.json({ inquiry: updated });
 });
 
+// Explicit JSON 404 for unknown /api/* routes (prevents HTML/empty responses)
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Return structured JSON for any unhandled /api/* errors (prevents empty/HTML responses)
+app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Unhandled API error:', err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: 'Internal server error. Please try again.' });
+});
+
 // ---------------- VITE / STATIC SERVING ----------------
 
 async function startServer() {
@@ -1239,6 +1272,13 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`SAKHI 2.0 server listening on http://localhost:${PORT}`);
+    void checkDatabaseHealth().then((status) => {
+      if (status.connected) {
+        console.log('[DB] PostgreSQL connected.');
+      } else {
+        console.warn(`[DB] PostgreSQL unavailable (${status.errorCode}). Check .env database settings.`);
+      }
+    });
   });
 }
 

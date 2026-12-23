@@ -248,7 +248,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithGoogle = useCallback(async () => {
     const cred = await signInWithGoogle();
-    const token = await cred.user.getIdToken();
+    const token = await cred.user.getIdToken(true);
     const res = await fetch(apiUrl('/api/auth/firebase-sync'), {
       method: 'POST',
       headers: {
@@ -259,11 +259,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       credentials: 'include',
       body: JSON.stringify({}),
     });
-    if (!res.ok) throw new Error('Unable to synchronize Google account.');
-    const data = (await res.json()) as { user: AuthUser };
-    setUser(data.user);
+    const text = await res.text();
+    let payload: { user?: AuthUser; error?: string } = {};
+    try {
+      payload = text ? (JSON.parse(text) as { user?: AuthUser; error?: string }) : {};
+    } catch {
+      // Non-JSON response
+    }
+    if (!res.ok || !payload.user) {
+      throw new Error(payload.error || `Unable to synchronize Google account (HTTP ${res.status}).`);
+    }
+    setUser(payload.user);
     await refreshDashboard();
-    return data.user;
+    return payload.user;
   }, [refreshDashboard]);
 
   const logout = useCallback(async () => {
