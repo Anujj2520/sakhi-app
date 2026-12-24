@@ -4,7 +4,7 @@ import type { ConfirmationResult, RecaptchaVerifier } from 'firebase/auth';
 import { ArrowRight, CheckCircle2, Lock, Mail, Phone, ShieldCheck } from 'lucide-react';
 import { Navbar } from '../components/Navbar.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
-import { apiUrl, createPhoneRecaptcha, logOutFirebase, sendPhoneOtp } from '../lib/firebase.ts';
+import { apiUrl, createPhoneRecaptcha, logOutFirebase, sendPhoneOtp, setStoredSessionToken } from '../lib/firebase.ts';
 
 function normalizePhoneE164(raw: string): string {
   const cleaned = raw.replace(/[\s\-()]/g, '');
@@ -13,7 +13,7 @@ function normalizePhoneE164(raw: string): string {
   return `+${cleaned}`;
 }
 
-async function readJsonSafe(res: Response): Promise<{ error?: string; message?: string; challengeToken?: string; cooldownSeconds?: number; user?: { isAdmin?: boolean } }> {
+async function readJsonSafe(res: Response): Promise<{ error?: string; message?: string; sessionToken?: string; challengeToken?: string; cooldownSeconds?: number; user?: { isAdmin?: boolean } }> {
   const text = await res.text();
   if (!text.trim()) {
     throw new Error(
@@ -21,7 +21,7 @@ async function readJsonSafe(res: Response): Promise<{ error?: string; message?: 
     );
   }
   try {
-    return JSON.parse(text) as { error?: string; message?: string; challengeToken?: string; cooldownSeconds?: number; user?: { isAdmin?: boolean } };
+    return JSON.parse(text) as { error?: string; message?: string; sessionToken?: string; challengeToken?: string; cooldownSeconds?: number; user?: { isAdmin?: boolean } };
   } catch {
     throw new Error(`Unexpected server response (HTTP ${res.status}). Verify the backend API URL.`);
   }
@@ -69,6 +69,7 @@ export function SignupPage() {
       });
       const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Registration failed.');
+      if (data.sessionToken) setStoredSessionToken(data.sessionToken);
       await refreshSession();
       navigate('/verify-otp', { state: { email: normalizedEmail, phone: normalizePhoneE164(mobileNumber), justRegistered: true, method: 'email' } });
     } catch (err) {
@@ -212,6 +213,7 @@ export function OtpVerificationPage() {
       });
       const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Invalid OTP.');
+      if (data.sessionToken) setStoredSessionToken(data.sessionToken);
       await refreshSession();
       navigate(data.user?.isAdmin ? '/admin' : '/dashboard');
     } catch (err) {
@@ -341,9 +343,10 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/auth/login'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email, password }) });
+      const res = await fetch(apiUrl('/api/auth/login'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: email.trim().toLowerCase(), password }) });
       const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Sign in failed.');
+      if (data.sessionToken) setStoredSessionToken(data.sessionToken);
       await refreshSession();
       navigate(data.user?.isAdmin ? '/admin' : '/dashboard');
     } catch (err) {
@@ -393,6 +396,7 @@ export function LoginPage() {
       const res = await fetch(apiUrl('/api/auth/email-otp/verify'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include', body: JSON.stringify({ email: otpEmail.trim().toLowerCase(), otp: emailOtp.trim(), challengeToken: emailChallengeToken, purpose: 'login' }) });
       const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Invalid OTP.');
+      if (data.sessionToken) setStoredSessionToken(data.sessionToken);
       await refreshSession();
       navigate(data.user?.isAdmin ? '/admin' : '/dashboard');
     } catch (err) {

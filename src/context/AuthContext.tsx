@@ -1,7 +1,17 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { io, type Socket } from 'socket.io-client';
-import { API_BASE_URL, apiFetch, apiUrl, auth, logOutFirebase, signInWithGoogle } from '../lib/firebase.ts';
+import {
+  API_BASE_URL,
+  apiFetch,
+  apiUrl,
+  auth,
+  clearStoredSessionToken,
+  getStoredSessionToken,
+  logOutFirebase,
+  setStoredSessionToken,
+  signInWithGoogle,
+} from '../lib/firebase.ts';
 import {
   playSosVoiceAlert,
   stopSosVoiceAlert,
@@ -173,6 +183,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (data.user) {
           await refreshDashboard();
         } else {
+          clearStoredSessionToken();
           setDashboard(null);
         }
       } else {
@@ -203,8 +214,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     let cancelled = false;
     async function connectSocket() {
-      let token: string | undefined;
-      if (auth.currentUser) {
+      let token: string | undefined = getStoredSessionToken() ?? undefined;
+      if (!token && auth.currentUser) {
         token = await auth.currentUser.getIdToken();
       }
       if (cancelled) return;
@@ -260,14 +271,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({}),
     });
     const text = await res.text();
-    let payload: { user?: AuthUser; error?: string } = {};
+    let payload: { user?: AuthUser; sessionToken?: string; error?: string } = {};
     try {
-      payload = text ? (JSON.parse(text) as { user?: AuthUser; error?: string }) : {};
+      payload = text ? (JSON.parse(text) as { user?: AuthUser; sessionToken?: string; error?: string }) : {};
     } catch {
       // Non-JSON response
     }
     if (!res.ok || !payload.user) {
       throw new Error(payload.error || `Unable to synchronize Google account (HTTP ${res.status}).`);
+    }
+    if (payload.sessionToken) {
+      setStoredSessionToken(payload.sessionToken);
     }
     setUser(payload.user);
     await refreshDashboard();
@@ -275,10 +289,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshDashboard]);
 
   const logout = useCallback(async () => {
+    const storedToken = getStoredSessionToken();
     try {
-      await fetch(apiUrl('/api/auth/logout'), { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include' });
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (storedToken) headers.Authorization = `Bearer ${storedToken}`;
+      await fetch(apiUrl('/api/auth/logout'), { method: 'POST', headers, credentials: 'include' });
       if (auth.currentUser) await logOutFirebase();
     } finally {
+      clearStoredSessionToken();
       setUser(null);
       setDashboard(null);
     }

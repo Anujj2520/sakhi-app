@@ -153,12 +153,67 @@ export async function syncFirebaseUserToDb(params: {
   return created;
 }
 
+async function resolveUserBySessionToken(rawToken: string): Promise<AuthenticatedUser | null> {
+  const tokenHash = hashSessionToken(rawToken);
+  const rows = await db
+    .select({ user: users, session: userSessions })
+    .from(userSessions)
+    .innerJoin(users, eq(userSessions.userId, users.id))
+    .where(
+      and(
+        eq(userSessions.sessionTokenHash, tokenHash),
+        isNull(userSessions.revokedAt),
+        gt(userSessions.expiresAt, new Date()),
+      ),
+    )
+    .limit(1);
+
+  if (rows.length === 0) return null;
+  const dbUser = rows[0].user;
+  if (dbUser.accountStatus !== 'active') return null;
+
+  const adminRows = await db
+    .select()
+    .from(adminUsers)
+    .where(eq(adminUsers.userId, dbUser.id))
+    .limit(1);
+
+  return {
+    id: dbUser.id,
+    uid: dbUser.uid,
+    email: dbUser.email,
+    fullName: dbUser.fullName,
+    mobileNumber: dbUser.mobileNumber,
+    role: dbUser.role,
+    isAdmin: dbUser.role === 'admin' || adminRows.length > 0,
+    adminLevel: adminRows[0]?.adminLevel ?? null,
+    phoneVerified: dbUser.phoneVerified,
+    isVerified: dbUser.isVerified,
+  };
+}
+
+export function isOpaqueSessionToken(token: string): boolean {
+  return /^[a-f0-9]{64}$/i.test(token);
+}
+
 export async function resolveAuthFromCredentials(
   bearerToken?: string | null,
   cookieToken?: string | null,
   onError?: (reason: { status: number; message: string }) => void,
 ): Promise<AuthenticatedUser | null> {
   if (bearerToken) {
+    // Support opaque server session tokens via Authorization header (reliable in APK/cross-origin WebViews)
+    if (isOpaqueSessionToken(bearerToken)) {
+      const sessionUser = await resolveUserBySessionToken(bearerToken);
+      if (sessionUser) return sessionUser;
+      if (cookieToken) {
+        const cookieUser = await resolveUserBySessionToken(cookieToken);
+        if (cookieUser) return cookieUser;
+      }
+      onError?.({ status: 401, message: 'Session expired. Please sign in again.' });
+      return null;
+    }
+
     let decoded;
     try {
       decoded = await adminAuth.verifyIdToken(bearerToken);
@@ -202,7 +257,8 @@ export async function resolveAuthFromCredentials(
         isVerified: dbUser.isVerified,
       };
     } catch (error) {
-      const code = (error as { code?: string })?.code || 'DB_ERROR';
+      const errObj = error as { code?: string; cause?: { code?: string } };
+      const code = errObj?.code || errObj?.cause?.code || 'DB_ERROR';
       const msg = error instanceof Error ? error.message : String(error);
       console.error('Firebase user database sync failed:', code, msg);
       onError?.({ status: 500, message: `Database sync failed (${code}). Check PostgreSQL connection.` });
@@ -211,42 +267,7 @@ export async function resolveAuthFromCredentials(
   }
 
   if (cookieToken) {
-    const tokenHash = hashSessionToken(cookieToken);
-    const rows = await db
-      .select({ user: users, session: userSessions })
-      .from(userSessions)
-      .innerJoin(users, eq(userSessions.userId, users.id))
-      .where(
-        and(
-          eq(userSessions.sessionTokenHash, tokenHash),
-          isNull(userSessions.revokedAt),
-          gt(userSessions.expiresAt, new Date()),
-        ),
-      )
-      .limit(1);
-
-    if (rows.length === 0) return null;
-    const dbUser = rows[0].user;
-    if (dbUser.accountStatus !== 'active') return null;
-
-    const adminRows = await db
-      .select()
-      .from(adminUsers)
-      .where(eq(adminUsers.userId, dbUser.id))
-      .limit(1);
-
-    return {
-      id: dbUser.id,
-      uid: dbUser.uid,
-      email: dbUser.email,
-      fullName: dbUser.fullName,
-      mobileNumber: dbUser.mobileNumber,
-      role: dbUser.role,
-      isAdmin: dbUser.role === 'admin' || adminRows.length > 0,
-      adminLevel: adminRows[0]?.adminLevel ?? null,
-      phoneVerified: dbUser.phoneVerified,
-      isVerified: dbUser.isVerified,
-    };
+    return resolveUserBySessionToken(cookieToken);
   }
 
   return null;

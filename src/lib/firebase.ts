@@ -112,15 +112,47 @@ export function apiUrl(path: string): string {
   return `${API_BASE_URL}${path}`;
 }
 
+export const SESSION_TOKEN_STORAGE_KEY = 'sakhi_session_token';
+
+export function getStoredSessionToken(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(SESSION_TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSessionToken(token: string | null | undefined): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (token) {
+      window.localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors (private browsing / restricted storage)
+  }
+}
+
+export function clearStoredSessionToken(): void {
+  setStoredSessionToken(null);
+}
+
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   await auth.authStateReady();
   const headers = new Headers(init.headers);
   headers.set('X-Requested-With', 'XMLHttpRequest');
 
-  const user = auth.currentUser;
-  if (user) {
-    const token = await user.getIdToken();
-    headers.set('Authorization', `Bearer ${token}`);
+  if (!headers.has('Authorization')) {
+    const user = auth.currentUser;
+    const storedToken = getStoredSessionToken();
+    if (storedToken) {
+      headers.set('Authorization', `Bearer ${storedToken}`);
+    } else if (user) {
+      const token = await user.getIdToken();
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
 
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {

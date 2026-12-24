@@ -69,19 +69,24 @@ app.use(
 );
 app.use(express.json({ limit: '1mb' }));
 
-// Allow requests from Capacitor Android APK WebView & configured APP_URL
+// Allow requests from Capacitor Android APK WebView, local/LAN dev servers & configured APP_URL
 const allowedOrigins = new Set(
   [
     'https://localhost',
     'http://localhost',
     'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
     'capacitor://localhost',
     process.env['APP_URL']?.replace(/\/+$/, ''),
   ].filter((v): v is string => Boolean(v)),
 );
+const privateLanOriginPattern = /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$/i;
+
 app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
-  if (typeof origin === 'string' && allowedOrigins.has(origin)) {
+  if (typeof origin === 'string' && (allowedOrigins.has(origin) || privateLanOriginPattern.test(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-device-api-key');
@@ -123,9 +128,28 @@ io.on('connection', (socket) => {
   }
 });
 
+function getPgErrorCode(error: unknown): string {
+  const errObj = error as { code?: string; cause?: { code?: string } };
+  return errObj?.code || errObj?.cause?.code || 'DB_ERROR';
+}
+
+function isLocalHostRequest(req: express.Request): boolean {
+  const rawHost = ((req.headers['x-forwarded-host'] as string) || req.headers.host || '').split(':')[0].toLowerCase();
+  return (
+    rawHost === 'localhost' ||
+    rawHost === '127.0.0.1' ||
+    rawHost === '::1' ||
+    /^192\.168\.\d+\.\d+$/.test(rawHost) ||
+    /^10\.\d+\.\d+\.\d+$/.test(rawHost) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(rawHost)
+  );
+}
+
 function isSecureRequest(req: express.Request): boolean {
   const proto = req.headers['x-forwarded-proto'];
-  return req.secure || proto === 'https' || isProd;
+  if (req.secure || proto === 'https') return true;
+  if (isLocalHostRequest(req)) return false;
+  return isProd;
 }
 
 function setSessionCookie(req: express.Request, res: express.Response, rawToken: string) {
@@ -289,6 +313,7 @@ app.post('/api/auth/register', async (req, res) => {
     });
 
     res.status(201).json({
+      sessionToken: rawToken,
       user: {
         id: createdUser.id,
         uid: createdUser.uid,
@@ -302,8 +327,9 @@ app.post('/api/auth/register', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Register error:', error);
-    res.status(500).json({ error: 'Registration failed. Please try again.' });
+    const code = getPgErrorCode(error);
+    console.error('Register error:', code, error);
+    res.status(500).json({ error: `Registration failed (${code}). Check PostgreSQL connection.` });
   }
 });
 
@@ -348,6 +374,7 @@ app.post('/api/auth/login', async (req, res) => {
     await writeAuditLog({ actorUserId: user.id, action: 'USER_LOGIN_EMAIL', resourceType: 'user', resourceId: String(user.id), ipAddress: req.ip || null });
 
     res.json({
+      sessionToken: rawToken,
       user: {
         id: user.id,
         uid: user.uid,
@@ -361,8 +388,9 @@ app.post('/api/auth/login', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ error: 'Login failed. Please try again.' });
+    const code = getPgErrorCode(error);
+    console.error('Login error:', code, error);
+    res.status(500).json({ error: `Login failed (${code}). Check PostgreSQL connection.` });
   }
 });
 
@@ -384,6 +412,7 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
     setSessionCookie(req, res, rawToken);
 
     res.json({
+      sessionToken: rawToken,
       user: {
         id: freshUser.id,
         uid: freshUser.uid,
@@ -397,8 +426,9 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
       },
     });
   } catch (error) {
-    console.error('Firebase sync error:', error);
-    res.status(500).json({ error: 'Unable to sync account.' });
+    const code = getPgErrorCode(error);
+    console.error('Firebase sync error:', code, error);
+    res.status(500).json({ error: `Unable to sync account (${code}). Check PostgreSQL connection.` });
   }
 });
 
@@ -535,8 +565,10 @@ app.post('/api/auth/email-otp/verify', async (req, res) => {
     const adminRows = await db.select().from(adminUsers).where(eq(adminUsers.userId, updatedUser.id)).limit(1);
     const isAdmin = updatedUser.role === 'admin' || adminRows.length > 0;
     const existingCookie = parseCookie(req.headers.cookie, SESSION_COOKIE_NAME);
+    let issuedToken: string | undefined;
     if (parsed.data.purpose === 'login' || !existingCookie) {
       const rawToken = crypto.randomBytes(32).toString('hex');
+      issuedToken = rawToken;
       await db.insert(userSessions).values({
         userId: updatedUser.id,
         sessionTokenHash: hashSessionToken(rawToken),
@@ -551,6 +583,7 @@ app.post('/api/auth/email-otp/verify', async (req, res) => {
     await writeAuditLog({ actorUserId: updatedUser.id, action: parsed.data.purpose === 'login' ? 'USER_LOGIN_EMAIL_OTP' : 'USER_EMAIL_VERIFIED', resourceType: 'user', resourceId: String(updatedUser.id), ipAddress: req.ip || null });
     res.json({
       ok: true,
+      ...(issuedToken ? { sessionToken: issuedToken } : {}),
       user: {
         id: updatedUser.id,
         uid: updatedUser.uid,
@@ -563,8 +596,10 @@ app.post('/api/auth/email-otp/verify', async (req, res) => {
         isVerified: updatedUser.isVerified,
       },
     });
-  } catch {
-    res.status(500).json({ error: 'Unable to verify email code right now.' });
+  } catch (error) {
+    const code = getPgErrorCode(error);
+    console.error('Email OTP verify error:', code, error);
+    res.status(500).json({ error: `Unable to verify email code right now (${code}).` });
   }
 });
 
@@ -581,8 +616,13 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 app.post('/api/auth/logout', async (req, res) => {
   try {
     const cookieToken = parseCookie(req.headers.cookie, SESSION_COOKIE_NAME);
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
     if (cookieToken) {
       await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.sessionTokenHash, hashSessionToken(cookieToken)));
+    }
+    if (bearerToken && /^[a-f0-9]{64}$/i.test(bearerToken)) {
+      await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.sessionTokenHash, hashSessionToken(bearerToken)));
     }
     clearSessionCookie(req, res);
     res.json({ ok: true });
