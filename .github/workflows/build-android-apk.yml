@@ -2,6 +2,11 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Hosted HTTPS backend URL (overrides VITE_API_BASE_URL repo variable/secret)'
+        required: false
+        type: string
   push:
     branches: [main, master]
     paths:
@@ -17,12 +22,36 @@ jobs:
   build-apk:
     name: Build SAKHI 2.0 Debug APK
     runs-on: ubuntu-latest
-    env:
-      VITE_API_BASE_URL: https://ais-pre-3gkz7rqfoufvtvkehn7u4u-935341980298.asia-southeast1.run.app
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve and validate VITE_API_BASE_URL
+        id: config
+        env:
+          INPUT_URL: ${{ inputs.api_base_url }}
+          VAR_URL: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          API_URL="${INPUT_URL:-${VAR_URL:-$SECRET_URL}}"
+          if [ -z "$API_URL" ]; then
+            echo "ERROR: VITE_API_BASE_URL is not configured. Set it in GitHub Actions Variables/Secrets or pass api_base_url when running manually."
+            exit 1
+          fi
+          case "$API_URL" in
+            https://localhost*|http://localhost*|https://127.0.0.1*|http://127.0.0.1*)
+              echo "ERROR: VITE_API_BASE_URL cannot point to localhost/127.0.0.1 for an Android APK."
+              exit 1
+              ;;
+            https://*)
+              ;;
+            *)
+              echo "ERROR: Production APK builds must use an https:// backend URL (got: $API_URL)."
+              exit 1
+              ;;
+          esac
+          echo "api_url=${API_URL%/}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -46,6 +75,8 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build web app for Android
+        env:
+          VITE_API_BASE_URL: ${{ steps.config.outputs.api_url }}
         run: npm run build
 
       - name: Sync web bundle into Android project

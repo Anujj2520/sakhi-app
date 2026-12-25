@@ -10,6 +10,7 @@ import {
   sanitizeVoicePrefs,
   saveCloudVoicePreferences,
 } from '../lib/firestore-sync.ts';
+import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from '../lib/firebase.ts';
 import {
   type SosVoiceSettings,
@@ -80,10 +81,13 @@ export function SosVoiceConfigCard() {
       }
     }
 
-    void hydrateFromCloud();
+    const unsub = onAuthStateChanged(auth, () => {
+      void hydrateFromCloud();
+    });
 
     return () => {
       cancelled = true;
+      unsub();
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
       if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
       streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -210,7 +214,8 @@ export function SosVoiceConfigCard() {
         isTest: true,
         note: `Voice alert test (${settings.language})`,
       }).catch(() => {
-        // Non-blocking audit log
+        setSyncState('error');
+        setSyncError('Voice alert played locally, but cloud test check-in could not be saved.');
       });
     }
   }

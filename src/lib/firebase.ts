@@ -112,6 +112,26 @@ export function apiUrl(path: string): string {
   return `${API_BASE_URL}${path}`;
 }
 
+export function isCapacitorNativeRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } };
+  if (typeof win.Capacitor?.isNativePlatform === 'function') {
+    return win.Capacitor.isNativePlatform();
+  }
+  return window.location.protocol === 'capacitor:';
+}
+
+export function getApiBaseConfigWarning(): string | null {
+  if (!isCapacitorNativeRuntime()) return null;
+  if (!API_BASE_URL) {
+    return 'VITE_API_BASE_URL is not configured for this APK build. Requests will hit the phone instead of your backend server.';
+  }
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|::1)(:|\/|$)/i.test(API_BASE_URL)) {
+    return 'VITE_API_BASE_URL points to localhost inside this APK. Rebuild with your hosted HTTPS backend URL or PC Wi-Fi IP.';
+  }
+  return null;
+}
+
 export const SESSION_TOKEN_STORAGE_KEY = 'sakhi_session_token';
 
 export function getStoredSessionToken(): string | null {

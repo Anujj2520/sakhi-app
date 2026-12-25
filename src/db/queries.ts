@@ -16,6 +16,7 @@ import {
   userProfiles,
   users,
 } from './schema.ts';
+import { dispatchQueuedNotifications } from '../lib/emergency-notifier.ts';
 
 export async function writeAuditLog(params: {
   actorUserId?: number | null;
@@ -147,6 +148,12 @@ export async function getUserDashboardData(userId: number) {
     .where(eq(healthReadings.userId, userId))
     .orderBy(desc(healthReadings.recordedAt))
     .limit(20);
+  const recentNotifications = await db
+    .select()
+    .from(emergencyNotifications)
+    .where(eq(emergencyNotifications.userId, userId))
+    .orderBy(desc(emergencyNotifications.sentAt))
+    .limit(20);
   const adminRows = await db
     .select()
     .from(adminUsers)
@@ -180,6 +187,7 @@ export async function getUserDashboardData(userId: number) {
     activeIncident,
     recentIncidents,
     recentAlerts,
+    recentNotifications,
     latestLocation: recentLocations[0] ?? null,
     recentLocations,
     latestHealthReading: recentHealth[0] ?? null,
@@ -212,6 +220,8 @@ export async function triggerSosIncident(params: {
       )[0] ?? userDevices[0]
     : userDevices[0];
 
+  const [userRow] = await db.select().from(users).where(eq(users.id, params.userId)).limit(1);
+
   const [lastLoc] = await db
     .select()
     .from(locationHistory)
@@ -219,8 +229,10 @@ export async function triggerSosIncident(params: {
     .orderBy(desc(locationHistory.recordedAt))
     .limit(1);
 
-  const lat = params.latitude ?? lastLoc?.latitude ?? 12.9716;
-  const lng = params.longitude ?? lastLoc?.longitude ?? 77.5946;
+  // Never fabricate default coordinates if no GPS fix or previous location exists
+  const lat = params.latitude ?? lastLoc?.latitude ?? null;
+  const lng = params.longitude ?? lastLoc?.longitude ?? null;
+  const hasCoords = typeof lat === 'number' && typeof lng === 'number';
   const code = `SOS-${Date.now().toString(36).toUpperCase()}-${crypto
     .randomBytes(2)
     .toString('hex')
@@ -237,7 +249,7 @@ export async function triggerSosIncident(params: {
       triggerSource: params.triggerSource,
       latitude: lat,
       longitude: lng,
-      accuracyMeters: params.accuracyMeters ?? lastLoc?.accuracyMeters ?? 10,
+      accuracyMeters: hasCoords ? (params.accuracyMeters ?? lastLoc?.accuracyMeters ?? null) : null,
       batteryAtTrigger: device?.batteryLevel ?? null,
       notes: params.notes ?? null,
     })
@@ -250,51 +262,103 @@ export async function triggerSosIncident(params: {
       .where(eq(devices.id, device.id));
   }
 
-  await db.insert(locationHistory).values({
-    userId: params.userId,
-    deviceId: device?.id ?? null,
-    incidentId: incident.id,
-    latitude: lat,
-    longitude: lng,
-    accuracyMeters: params.accuracyMeters ?? 10,
-    source: params.triggerSource === 'wearable_sim' ? 'simulator' : 'browser_gps',
-    addressLabel: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
-    isEmergencyTrack: !params.isTest,
-  });
+  const locationSource =
+    params.triggerSource === 'wearable_hardware' || params.triggerSource === 'wearable_fall_sensor'
+      ? 'hardware_gps'
+      : params.triggerSource === 'wearable_sim'
+        ? 'simulator'
+        : 'browser_gps';
+
+  if (hasCoords) {
+    await db.insert(locationHistory).values({
+      userId: params.userId,
+      deviceId: device?.id ?? null,
+      incidentId: incident.id,
+      latitude: lat,
+      longitude: lng,
+      accuracyMeters: params.accuracyMeters ?? lastLoc?.accuracyMeters ?? null,
+      source: locationSource,
+      addressLabel: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+      isEmergencyTrack: !params.isTest,
+    });
+  }
 
   const contacts = await db
     .select()
     .from(emergencyContacts)
     .where(eq(emergencyContacts.userId, params.userId));
 
+  const createdNotifications: Array<{
+    id: number;
+    channel: string;
+    recipientName: string;
+    recipientTarget: string;
+    isTest: boolean;
+  }> = [];
+
+  const coordsText = hasCoords ? `${lat.toFixed(4)}, ${lng.toFixed(4)}` : 'GPS unavailable';
+
   for (const contact of contacts) {
     if (contact.notifyViaSms) {
-      await db.insert(emergencyNotifications).values({
-        incidentId: incident.id,
-        userId: params.userId,
-        contactId: contact.id,
-        channel: 'sms',
-        recipientName: contact.name,
-        recipientTarget: contact.phoneNumber,
-        deliveryStatus: params.isTest ? 'simulated' : 'queued',
-        payloadSummary: `${params.isTest ? '[TEST] ' : ''}SOS triggered (${code}) at ${lat.toFixed(4)}, ${lng.toFixed(4)}`,
-        isTest: params.isTest,
+      const [row] = await db
+        .insert(emergencyNotifications)
+        .values({
+          incidentId: incident.id,
+          userId: params.userId,
+          contactId: contact.id,
+          channel: 'sms',
+          recipientName: contact.name,
+          recipientTarget: contact.phoneNumber,
+          deliveryStatus: 'queued',
+          payloadSummary: `${params.isTest ? '[TEST] ' : ''}Queued SOS alert (${code}) · ${coordsText}`,
+          isTest: params.isTest,
+        })
+        .returning();
+      createdNotifications.push({
+        id: row.id,
+        channel: row.channel,
+        recipientName: row.recipientName,
+        recipientTarget: row.recipientTarget,
+        isTest: row.isTest,
       });
     }
     if (contact.notifyViaEmail && contact.email) {
-      await db.insert(emergencyNotifications).values({
-        incidentId: incident.id,
-        userId: params.userId,
-        contactId: contact.id,
-        channel: 'email',
-        recipientName: contact.name,
-        recipientTarget: contact.email,
-        deliveryStatus: params.isTest ? 'simulated' : 'queued',
-        payloadSummary: `${params.isTest ? '[TEST] ' : ''}SOS alert dispatched (${code})`,
-        isTest: params.isTest,
+      const [row] = await db
+        .insert(emergencyNotifications)
+        .values({
+          incidentId: incident.id,
+          userId: params.userId,
+          contactId: contact.id,
+          channel: 'email',
+          recipientName: contact.name,
+          recipientTarget: contact.email,
+          deliveryStatus: 'queued',
+          payloadSummary: `${params.isTest ? '[TEST] ' : ''}Queued SOS email (${code}) · ${coordsText}`,
+          isTest: params.isTest,
+        })
+        .returning();
+      createdNotifications.push({
+        id: row.id,
+        channel: row.channel,
+        recipientName: row.recipientName,
+        recipientTarget: row.recipientTarget,
+        isTest: row.isTest,
       });
     }
   }
+
+  const notificationSummary = await dispatchQueuedNotifications({
+    notifications: createdNotifications,
+    alert: {
+      incidentCode: code,
+      userName: userRow?.fullName || 'SAKHI Member',
+      triggerSource: params.triggerSource,
+      latitude: lat,
+      longitude: lng,
+      isTest: params.isTest,
+      activatedAt: incident.activatedAt,
+    },
+  });
 
   const [createdAlert] = await db
     .insert(alerts)
@@ -306,12 +370,17 @@ export async function triggerSosIncident(params: {
       category: params.isTest ? 'test_sos' : 'sos',
       severity: params.isTest ? 'warning' : 'critical',
       title: params.isTest ? 'Test SOS Triggered' : 'Emergency SOS Activated',
-      description: `Incident ${code} triggered via ${params.triggerSource.replace(/_/g, ' ')}.`,
+      description: `Incident ${code} triggered via ${params.triggerSource.replace(/_/g, ' ')}. Alerts — sent: ${notificationSummary.sent}, unconfigured: ${notificationSummary.unconfigured}, failed: ${notificationSummary.failed}, simulated: ${notificationSummary.simulated}.`,
       status: 'unread',
     })
     .returning();
 
-  return { incident, alert: createdAlert, notifiedCount: contacts.length };
+  return {
+    incident,
+    alert: createdAlert,
+    notifiedCount: notificationSummary.sent,
+    notificationSummary,
+  };
 }
 
 export async function getAdminOverviewData() {

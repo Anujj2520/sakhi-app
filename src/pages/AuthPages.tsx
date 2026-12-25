@@ -431,9 +431,23 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      await confirmation.confirm(otp.trim());
+      const cred = await confirmation.confirm(otp.trim());
+      const idToken = await cred.user.getIdToken(true);
+      const syncRes = await fetch(apiUrl('/api/auth/firebase-sync'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const syncData = await readJsonSafe(syncRes);
+      if (!syncRes.ok) throw new Error(syncData.error || 'Unable to sync phone sign-in account.');
+      if (syncData.sessionToken) setStoredSessionToken(syncData.sessionToken);
       await refreshSession();
-      navigate('/dashboard');
+      navigate(syncData.user?.isAdmin ? '/admin' : '/dashboard');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid OTP.');
     } finally {

@@ -110,6 +110,19 @@ export interface HealthReadingItem {
   recordedAt: string;
 }
 
+export interface EmergencyNotificationItem {
+  id: number;
+  incidentId: number | null;
+  contactId: number | null;
+  channel: string;
+  recipientName: string;
+  recipientTarget: string;
+  deliveryStatus: string;
+  payloadSummary: string | null;
+  isTest: boolean;
+  sentAt: string;
+}
+
 export interface DashboardData {
   user: (AuthUser & { dateOfBirth?: string | null; createdAt?: string }) | null;
   profile: {
@@ -128,6 +141,7 @@ export interface DashboardData {
   activeIncident: EmergencyIncident | null;
   recentIncidents: EmergencyIncident[];
   recentAlerts: AlertItem[];
+  recentNotifications: EmergencyNotificationItem[];
   latestLocation: LocationItem | null;
   recentLocations: LocationItem[];
   latestHealthReading: HealthReadingItem | null;

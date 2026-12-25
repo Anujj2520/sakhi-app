@@ -51,6 +51,10 @@ import {
   sendVerificationEmailOtp,
   verifyEmailOtpChallenge,
 } from './src/lib/email-otp.ts';
+import {
+  dispatchQueuedNotifications,
+  getNotificationGatewayStatus,
+} from './src/lib/emergency-notifier.ts';
 
 dotenv.config();
 
@@ -172,7 +176,7 @@ function clearSessionCookie(req: express.Request, res: express.Response) {
   );
 }
 
-// Health check (includes live PostgreSQL connectivity probe without leaking secrets)
+// Health check (includes live PostgreSQL connectivity probe & gateway configuration flags without leaking secrets)
 app.get('/api/healthz', async (_req, res) => {
   const dbStatus = await checkDatabaseHealth();
   res.json({
@@ -180,6 +184,7 @@ app.get('/api/healthz', async (_req, res) => {
     service: 'sakhi-api',
     database: dbStatus.connected ? 'connected' : 'unavailable',
     ...(dbStatus.connected ? {} : { databaseErrorCode: dbStatus.errorCode }),
+    notificationGateways: getNotificationGatewayStatus(),
   });
 });
 
@@ -833,24 +838,99 @@ app.delete('/api/contacts/:id', requireAuth, async (req: AuthRequest, res) => {
 
 app.post('/api/contacts/:id/test', requireAuth, async (req: AuthRequest, res) => {
   const contactId = Number(req.params.id);
-  const [contact] = await db.select().from(emergencyContacts).where(and(eq(emergencyContacts.id, contactId), eq(emergencyContacts.userId, req.authUser!.id))).limit(1);
-  if (!contact) {
-    res.status(404).json({ error: 'Contact not found.' });
+  if (!Number.isFinite(contactId)) {
+    res.status(400).json({ error: 'Invalid contact ID.' });
     return;
   }
-  const now = new Date();
-  await db.update(emergencyContacts).set({ lastTestNotifiedAt: now, isVerified: true, updatedAt: now }).where(eq(emergencyContacts.id, contact.id));
-  await db.insert(emergencyNotifications).values({
-    userId: req.authUser!.id,
-    contactId: contact.id,
-    channel: 'sms',
-    recipientName: contact.name,
-    recipientTarget: contact.phoneNumber,
-    deliveryStatus: 'simulated',
-    payloadSummary: `Test alert sent to ${contact.name} (${contact.phoneNumber})`,
-    isTest: true,
-  });
-  res.json({ ok: true, message: `Test notification logged for ${contact.name}.` });
+  try {
+    const [contact] = await db.select().from(emergencyContacts).where(and(eq(emergencyContacts.id, contactId), eq(emergencyContacts.userId, req.authUser!.id))).limit(1);
+    if (!contact) {
+      res.status(404).json({ error: 'Contact not found.' });
+      return;
+    }
+
+    const createdRows: Array<{
+      id: number;
+      channel: string;
+      recipientName: string;
+      recipientTarget: string;
+      isTest: boolean;
+    }> = [];
+
+    if (contact.notifyViaSms) {
+      const [smsRow] = await db.insert(emergencyNotifications).values({
+        userId: req.authUser!.id,
+        contactId: contact.id,
+        channel: 'sms',
+        recipientName: contact.name,
+        recipientTarget: contact.phoneNumber,
+        deliveryStatus: 'queued',
+        payloadSummary: `Queued test SMS for ${contact.name}`,
+        isTest: true,
+      }).returning();
+      createdRows.push({
+        id: smsRow.id,
+        channel: smsRow.channel,
+        recipientName: smsRow.recipientName,
+        recipientTarget: smsRow.recipientTarget,
+        isTest: true,
+      });
+    }
+
+    if (contact.notifyViaEmail && contact.email) {
+      const [emailRow] = await db.insert(emergencyNotifications).values({
+        userId: req.authUser!.id,
+        contactId: contact.id,
+        channel: 'email',
+        recipientName: contact.name,
+        recipientTarget: contact.email,
+        deliveryStatus: 'queued',
+        payloadSummary: `Queued test email for ${contact.name}`,
+        isTest: true,
+      }).returning();
+      createdRows.push({
+        id: emailRow.id,
+        channel: emailRow.channel,
+        recipientName: emailRow.recipientName,
+        recipientTarget: emailRow.recipientTarget,
+        isTest: true,
+      });
+    }
+
+    const summary = await dispatchQueuedNotifications({
+      notifications: createdRows,
+      alert: {
+        incidentCode: `TEST-${Date.now().toString(36).toUpperCase()}`,
+        userName: req.authUser!.fullName,
+        triggerSource: 'contact_test',
+        latitude: null,
+        longitude: null,
+        isTest: true,
+        activatedAt: new Date(),
+      },
+    });
+
+    const now = new Date();
+    // Only mark contact as verified when an external provider actually confirmed delivery
+    const confirmedDelivery = summary.sent > 0;
+    await db.update(emergencyContacts).set({
+      lastTestNotifiedAt: now,
+      ...(confirmedDelivery ? { isVerified: true } : {}),
+      updatedAt: now,
+    }).where(eq(emergencyContacts.id, contact.id));
+
+    const message = confirmedDelivery
+      ? `Confirmed test alert delivered to ${contact.name} (sent: ${summary.sent}, failed: ${summary.failed}, simulated: ${summary.simulated}).`
+      : summary.failed > 0
+        ? `Test alert delivery failed for ${contact.name} (failed: ${summary.failed}). Check gateway credentials or recipient details.`
+        : `Test alert simulated for ${contact.name} (no live SMS/Email gateway configured yet — not actually delivered).`;
+
+    res.json({ ok: true, confirmedDelivery, notificationSummary: summary, message });
+  } catch (error) {
+    const code = getPgErrorCode(error);
+    console.error('Test contact alert error:', code, error);
+    res.status(500).json({ error: `Unable to send test alert (${code}).` });
+  }
 });
 
 // ---------------- SOS & INCIDENTS ----------------
@@ -1035,12 +1115,6 @@ app.post('/api/hardware/v1/telemetry', async (req, res) => {
     res.status(401).json({ error: 'Device API key required.' });
     return;
   }
-  const keyHash = hashSessionToken(apiKey);
-  const [dev] = await db.select().from(devices).where(eq(devices.deviceApiKeyHash, keyHash)).limit(1);
-  if (!dev || !dev.userId) {
-    res.status(401).json({ error: 'Unrecognized device key.' });
-    return;
-  }
   const parsed = z.object({
     batteryLevel: z.number().int().min(0).max(100),
     gsmSignal: z.number().int().min(0).max(5),
@@ -1059,105 +1133,126 @@ app.post('/api/hardware/v1/telemetry', async (req, res) => {
     return;
   }
 
-  const data = parsed.data;
-  const triggerSos = Boolean(data.sosPressed || data.fallDetected);
-  let alertCreated = false;
+  try {
+    const keyHash = hashSessionToken(apiKey);
+    const [dev] = await db.select().from(devices).where(eq(devices.deviceApiKeyHash, keyHash)).limit(1);
+    if (!dev || !dev.userId) {
+      res.status(401).json({ error: 'Unrecognized device key.' });
+      return;
+    }
 
-  await db.update(devices).set({
-    batteryLevel: data.batteryLevel,
-    gsmSignal: data.gsmSignal,
-    heartRateBpm: data.heartRateBpm ?? dev.heartRateBpm,
-    gpsStatus: data.latitude !== undefined && data.longitude !== undefined ? 'locked' : dev.gpsStatus,
-    connectionStatus: triggerSos ? 'emergency_active' : data.batteryLevel < 20 ? 'low_battery' : 'connected',
-    lastSyncedAt: new Date(),
-    updatedAt: new Date(),
-  }).where(eq(devices.id, dev.id));
+    const data = parsed.data;
+    const triggerSos = Boolean(data.sosPressed || data.fallDetected);
+    let alertCreated = false;
+    let notificationSummary = null;
 
-  await db.insert(deviceTelemetry).values({
-    deviceId: dev.id,
-    userId: dev.userId,
-    batteryLevel: data.batteryLevel,
-    gsmSignal: data.gsmSignal,
-    heartRateBpm: data.heartRateBpm ?? null,
-    sourceMode: 'hardware',
-  });
+    await db.update(devices).set({
+      batteryLevel: data.batteryLevel,
+      gsmSignal: data.gsmSignal,
+      heartRateBpm: data.heartRateBpm ?? dev.heartRateBpm,
+      gpsStatus: data.latitude !== undefined && data.longitude !== undefined ? 'locked' : dev.gpsStatus,
+      connectionStatus: triggerSos ? 'emergency_active' : data.batteryLevel < 20 ? 'low_battery' : 'connected',
+      lastSyncedAt: new Date(),
+      updatedAt: new Date(),
+    }).where(eq(devices.id, dev.id));
 
-  if (data.latitude !== undefined && data.longitude !== undefined) {
-    await db.insert(locationHistory).values({
-      userId: dev.userId,
+    await db.insert(deviceTelemetry).values({
       deviceId: dev.id,
-      latitude: data.latitude,
-      longitude: data.longitude,
-      addressLabel: data.satellites ? `NEO-6M GPS (${data.satellites} sats)` : 'NEO-6M Hardware GPS',
-      source: 'hardware_gps',
-      isEmergencyTrack: triggerSos,
-    });
-  }
-
-  if (data.heartRateBpm !== undefined) {
-    const abnormalHr = data.heartRateBpm > 110 || data.heartRateBpm < 50;
-    const lowSpo2 = data.spo2Percent !== undefined && data.spo2Percent < 94;
-    const isAbnormal = abnormalHr || lowSpo2;
-    const reasonParts: string[] = [];
-    if (data.heartRateBpm > 110) reasonParts.push(`Elevated HR (${data.heartRateBpm} BPM)`);
-    if (data.heartRateBpm < 50) reasonParts.push(`Low HR (${data.heartRateBpm} BPM)`);
-    if (lowSpo2) reasonParts.push(`Low SpO2 (${data.spo2Percent}%)`);
-
-    await db.insert(healthReadings).values({
       userId: dev.userId,
-      deviceId: dev.id,
-      heartRateBpm: data.heartRateBpm,
-      isAbnormal,
-      abnormalityReason: reasonParts.length > 0 ? reasonParts.join(' · ') : null,
-      source: 'max30100',
+      batteryLevel: data.batteryLevel,
+      gsmSignal: data.gsmSignal,
+      heartRateBpm: data.heartRateBpm ?? null,
+      sourceMode: 'hardware',
     });
 
-    if (isAbnormal) {
-      await db.insert(alerts).values({
-        alertCode: `HLT-${Date.now().toString(36).toUpperCase()}`,
+    if (data.latitude !== undefined && data.longitude !== undefined) {
+      await db.insert(locationHistory).values({
         userId: dev.userId,
         deviceId: dev.id,
-        category: 'health',
-        severity: 'high',
-        title: 'Abnormal Vitals from MAX30100',
-        description: reasonParts.join(' · '),
+        latitude: data.latitude,
+        longitude: data.longitude,
+        addressLabel: data.satellites ? `NEO-6M GPS (${data.satellites} sats)` : 'NEO-6M Hardware GPS',
+        source: 'hardware_gps',
+        isEmergencyTrack: triggerSos,
+      });
+    }
+
+    if (data.heartRateBpm !== undefined) {
+      const abnormalHr = data.heartRateBpm > 110 || data.heartRateBpm < 50;
+      const lowSpo2 = data.spo2Percent !== undefined && data.spo2Percent < 94;
+      const isAbnormal = abnormalHr || lowSpo2;
+      const reasonParts: string[] = [];
+      if (data.heartRateBpm > 110) reasonParts.push(`Elevated HR (${data.heartRateBpm} BPM)`);
+      if (data.heartRateBpm < 50) reasonParts.push(`Low HR (${data.heartRateBpm} BPM)`);
+      if (lowSpo2) reasonParts.push(`Low SpO2 (${data.spo2Percent}%)`);
+
+      await db.insert(healthReadings).values({
+        userId: dev.userId,
+        deviceId: dev.id,
+        heartRateBpm: data.heartRateBpm,
+        isAbnormal,
+        abnormalityReason: reasonParts.length > 0 ? reasonParts.join(' · ') : null,
+        source: 'max30100',
+      });
+
+      if (isAbnormal) {
+        await db.insert(alerts).values({
+          alertCode: `HLT-${Date.now().toString(36).toUpperCase()}`,
+          userId: dev.userId,
+          deviceId: dev.id,
+          category: 'health',
+          severity: 'high',
+          title: 'Abnormal Vitals from MAX30100',
+          description: reasonParts.join(' · '),
+          status: 'unread',
+        });
+        alertCreated = true;
+      }
+    }
+
+    if (data.fallDetected) {
+      await db.insert(alerts).values({
+        alertCode: `FALL-${Date.now().toString(36).toUpperCase()}`,
+        userId: dev.userId,
+        deviceId: dev.id,
+        category: 'sos',
+        severity: 'critical',
+        title: 'MPU6050 Fall / Impact Detected',
+        description: data.impactG !== undefined
+          ? `Sudden impact of ${data.impactG.toFixed(2)}g detected by Sakhi motion sensor.`
+          : 'Sudden fall/impact detected by Sakhi motion sensor.',
         status: 'unread',
       });
       alertCreated = true;
     }
-  }
 
-  if (data.fallDetected) {
-    await db.insert(alerts).values({
-      alertCode: `FALL-${Date.now().toString(36).toUpperCase()}`,
-      userId: dev.userId,
-      deviceId: dev.id,
-      category: 'sos',
-      severity: 'critical',
-      title: 'MPU6050 Fall / Impact Detected',
-      description: data.impactG !== undefined
-        ? `Sudden impact of ${data.impactG.toFixed(2)}g detected by Sakhi motion sensor.`
-        : 'Sudden fall/impact detected by Sakhi motion sensor.',
-      status: 'unread',
+    if (triggerSos) {
+      const sosResult = await triggerSosIncident({
+        userId: dev.userId,
+        deviceId: dev.id,
+        triggerSource: data.fallDetected ? 'wearable_fall_sensor' : 'wearable_hardware',
+        isTest: false,
+        latitude: data.latitude ?? null,
+        longitude: data.longitude ?? null,
+      });
+      notificationSummary = sosResult.notificationSummary;
+      io.to(`user:${dev.userId}`).emit('sos:activated', sosResult.incident);
+      io.to('admins').emit('admin:sos_activated', sosResult.incident);
+    }
+
+    io.to(`user:${dev.userId}`).emit('device:updated', { id: dev.id });
+    res.json({
+      ok: true,
+      sosTriggered: triggerSos,
+      alertCreated,
+      notificationSummary,
+      serverTime: new Date().toISOString(),
     });
-    alertCreated = true;
+  } catch (error) {
+    const code = getPgErrorCode(error);
+    console.error('Hardware telemetry error:', code, error);
+    res.status(500).json({ error: `Telemetry processing failed (${code}).` });
   }
-
-  if (triggerSos) {
-    const sosResult = await triggerSosIncident({
-      userId: dev.userId,
-      deviceId: dev.id,
-      triggerSource: data.fallDetected ? 'wearable_fall_sensor' : 'wearable_hardware',
-      isTest: false,
-      latitude: data.latitude ?? null,
-      longitude: data.longitude ?? null,
-    });
-    io.to(`user:${dev.userId}`).emit('sos:activated', sosResult.incident);
-    io.to('admins').emit('admin:sos_activated', sosResult.incident);
-  }
-
-  io.to(`user:${dev.userId}`).emit('device:updated', { id: dev.id });
-  res.json({ ok: true, sosTriggered: triggerSos, alertCreated, serverTime: new Date().toISOString() });
 });
 
 // ---------------- LOCATION, ALERTS & HEALTH ----------------

@@ -50,11 +50,15 @@ export function EmergencyContactsPage() {
   }
 
   async function testContact(id: number) {
-    const res = await apiFetch(`/api/contacts/${id}/test`, { method: 'POST' });
-    const data = await res.json();
-    if (res.ok) {
-      setFeedback(data.message);
+    setFeedback(null);
+    try {
+      const res = await apiFetch(`/api/contacts/${id}/test`, { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || `Test alert failed (HTTP ${res.status}).`);
+      setFeedback(data.message || 'Test alert processed.');
       await refreshDashboard();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to send test alert.');
     }
   }
 

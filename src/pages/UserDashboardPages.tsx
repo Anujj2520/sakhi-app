@@ -22,10 +22,12 @@ import { SosHoldButton } from '../components/SosHoldButton.tsx';
 import { SosVoiceConfigCard } from '../components/SosVoiceConfigCard.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/firebase.ts';
+import { getVerifiedFirebaseUid, logCloudSosCheckin } from '../lib/firestore-sync.ts';
 import { playSosVoiceAlert, stopSosVoiceAlert, unlockSosAudio } from '../lib/sos-audio.ts';
 
 export function DashboardPage() {
   const { user, dashboard, refreshDashboard } = useAuth();
+  const [sosError, setSosError] = useState<string | null>(null);
   const device = dashboard?.primaryDevice;
   const activeIncident = dashboard?.activeIncident;
   const unreadCount = dashboard?.recentAlerts.filter((a) => a.status === 'unread').length ?? 0;
@@ -100,12 +102,20 @@ export function DashboardPage() {
               holdSeconds={dashboard?.profile?.sosHoldSeconds ?? 3}
               label="Hold to trigger SOS"
               onTrigger={async () => {
+                setSosError(null);
                 unlockSosAudio();
                 void playSosVoiceAlert({ isTest: false });
-                const res = await apiFetch('/api/sos/trigger', { method: 'POST', body: JSON.stringify({ isTest: false, triggerSource: 'dashboard' }) });
-                if (res.ok) await refreshDashboard();
+                try {
+                  const res = await apiFetch('/api/sos/trigger', { method: 'POST', body: JSON.stringify({ isTest: false, triggerSource: 'dashboard' }) });
+                  const data = (await res.json().catch(() => ({}))) as { error?: string };
+                  if (!res.ok) throw new Error(data.error || `SOS request failed (HTTP ${res.status}).`);
+                  await refreshDashboard();
+                } catch (err) {
+                  setSosError(err instanceof Error ? err.message : 'Unable to send SOS to backend. Call 112 if this is a real emergency.');
+                }
               }}
             />
+            {sosError && <p className="mt-3 text-center text-xs text-red-300">{sosError}</p>}
             <Link to="/sos" className="mt-5 text-xs font-medium text-[#C8CDD4] underline underline-offset-4 hover:text-white">Open full SOS console</Link>
           </div>
         </div>
@@ -139,12 +149,38 @@ export function SosPage() {
         method: 'POST',
         body: JSON.stringify({ isTest, triggerSource: 'web_app', ...coords }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'SOS failed.');
-      setFeedback(isTest ? `Test SOS (${data.incident.incidentCode}) recorded & alert voice note played.` : `Emergency SOS (${data.incident.incidentCode}) activated & alert voice note playing.`);
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        incident?: { incidentCode: string; latitude: number | null; longitude: number | null };
+        notificationSummary?: { total: number; sent: number; failed: number; unconfigured: number; simulated: number };
+      };
+      if (!res.ok || !data.incident) throw new Error(data.error || `SOS failed (HTTP ${res.status}).`);
+
+      if (getVerifiedFirebaseUid()) {
+        void logCloudSosCheckin({
+          id: data.incident.incidentCode,
+          isTest,
+          note: `${isTest ? 'Test' : 'Live'} SOS via web app`,
+        }).catch(() => undefined);
+      }
+
+      const ns = data.notificationSummary;
+      const gpsNote =
+        typeof data.incident.latitude === 'number' && typeof data.incident.longitude === 'number'
+          ? 'GPS attached.'
+          : 'GPS unavailable.';
+      const deliveryNote = ns
+        ? ns.total === 0
+          ? 'No emergency contacts configured.'
+          : `Delivery — confirmed: ${ns.sent}, simulated: ${ns.simulated}, unconfigured: ${ns.unconfigured}, failed: ${ns.failed}.`
+        : '';
+
+      setFeedback(
+        `${isTest ? 'Test SOS' : 'Emergency SOS'} (${data.incident.incidentCode}) recorded. ${gpsNote} ${deliveryNote}`,
+      );
       await refreshDashboard();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to trigger SOS.');
+      setFeedback(err instanceof Error ? err.message : 'Unable to trigger SOS. Check network or call 112.');
     } finally {
       setBusy(false);
     }
@@ -175,12 +211,41 @@ export function SosPage() {
           {active && (
             <div className="mt-6 w-full max-w-lg rounded-lg border border-[#DC2626]/50 bg-[#DC2626]/10 p-4 text-left">
               <p className="font-mono text-xs font-semibold text-[#EF4444]">{active.isTest ? 'TEST INCIDENT ACTIVE' : 'LIVE EMERGENCY ACTIVE'} · {active.incidentCode}</p>
-              <p className="mt-1 text-xs text-[#E1E4E8]">Triggered via {active.triggerSource.replace(/_/g, ' ')}. Location recorded at {active.latitude?.toFixed(4)}, {active.longitude?.toFixed(4)}.</p>
+              <p className="mt-1 text-xs text-[#E1E4E8]">
+                Triggered via {active.triggerSource.replace(/_/g, ' ')}.{' '}
+                {typeof active.latitude === 'number' && typeof active.longitude === 'number'
+                  ? `Location recorded at ${active.latitude.toFixed(4)}, ${active.longitude.toFixed(4)}.`
+                  : 'GPS coordinates unavailable for this alert.'}
+              </p>
               <button type="button" onClick={() => void cancelActive()} disabled={busy} className="mt-3 min-h-[38px] rounded-lg bg-[#121316] px-4 text-xs font-semibold text-white hover:bg-[#1E2128]">Cancel / Mark Safe</button>
             </div>
           )}
           {feedback && <p className="mt-4 text-xs text-[#C8CDD4]">{feedback}</p>}
         </div>
+
+        {(dashboard?.recentNotifications?.length ?? 0) > 0 && (
+          <div className="rounded-xl border border-[#272A30] bg-[#16181D] p-5">
+            <h3 className="font-display text-sm font-bold text-white">Recent Contact Notification Log</h3>
+            <p className="mt-1 text-xs text-[#9AA1AD]">Only gateway-confirmed deliveries are shown as <span className="font-mono text-emerald-400">sent</span>.</p>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#24272E] text-[#9AA1AD]">
+                  <tr><th className="py-2 pr-3">Recipient</th><th className="py-2 pr-3">Channel</th><th className="py-2 pr-3">Status</th><th className="py-2">Details</th></tr>
+                </thead>
+                <tbody className="divide-y divide-[#202329]">
+                  {(dashboard?.recentNotifications ?? []).slice(0, 8).map((n) => (
+                    <tr key={n.id}>
+                      <td className="py-2 pr-3 text-white">{n.recipientName}</td>
+                      <td className="py-2 pr-3 font-mono uppercase text-[#C8CDD4]">{n.channel}</td>
+                      <td className={`py-2 pr-3 font-mono font-semibold ${n.deliveryStatus === 'sent' ? 'text-emerald-400' : n.deliveryStatus === 'failed' ? 'text-[#EF4444]' : 'text-[#C8CDD4]'}`}>{n.deliveryStatus}</td>
+                      <td className="py-2 text-[#9AA1AD]">{n.payloadSummary || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         <SosVoiceConfigCard />
       </div>
@@ -369,12 +434,12 @@ export function WearablePage() {
           </div>
           <div className="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
             {[
-              { name: 'ESP32 DevKit V1', detail: 'Main MCU · Wi-Fi HTTPS · SOS GPIO 4 / BOOT' },
-              { name: 'SIM800L GSM/GPRS', detail: 'UART2 (GPIO 16/17) · Signal + Offline SMS Fallback' },
-              { name: 'NEO-6M GPS', detail: 'UART1 (GPIO 26/27) · Live Lat/Lng & Satellites' },
-              { name: 'MPU6050 Motion', detail: 'I2C (GPIO 21/22) · Fall & Impact Auto-SOS (>3.2g)' },
-              { name: 'MAX30100 Vitals', detail: 'I2C (GPIO 21/22) · Heart Rate BPM & SpO2 Alerts' },
-              { name: 'Li-Po + TP4056 + Boost', detail: 'ADC Divider GPIO 35 · SIM800L 2A Dedicated Rail' },
+              { name: 'ESP32 DevKit V1', detail: 'Main MCU · Wi-Fi HTTPS POST to Backend API · Independent from Android MainActivity' },
+              { name: 'Physical SOS Button', detail: 'GPIO 4 → GND (internal pull-up) · Built-in BOOT (GPIO 0) supported' },
+              { name: 'NEO-6M GPS Module', detail: 'UART1 (GPIO 26/27) · Feeds live coordinates & satellite count to ESP32' },
+              { name: 'SIM800L 2G SIM Module', detail: 'UART2 (GPIO 16/17) · Signal check + Offline direct emergency SMS fallback' },
+              { name: 'MPU6050 Motion', detail: 'I2C (GPIO 21/22) · Sudden fall/impact alert (>3.2g threshold)' },
+              { name: 'MAX30100 + Power', detail: 'I2C (GPIO 21/22) HR/SpO2 · Li-Po/TP4056/Boost + GPIO 35 battery ADC' },
             ].map((mod) => (
               <div key={mod.name} className="rounded-lg border border-[#24272E] bg-[#121316] p-3.5">
                 <p className="font-semibold text-white">{mod.name}</p>
@@ -383,7 +448,7 @@ export function WearablePage() {
             ))}
           </div>
           <p className="text-[11px] text-[#9AA1AD]">
-            Full firmware sketch, AndroidManifest permissions, and Capacitor APK build steps are saved in <span className="font-mono text-[#E1E4E8]">SAKHI_APP_GUIDE.md</span> and <span className="font-mono text-[#E1E4E8]">hardware/sakhi_esp32_firmware/</span>.
+            Firmware uses Wi-Fi HTTPS POST as primary backend link and SIM800L direct SMS when Wi-Fi is offline (2G GPRS backend streaming is planned/optional). See <span className="font-mono text-[#E1E4E8]">SAKHI_APP_GUIDE.md</span> and <span className="font-mono text-[#E1E4E8]">hardware/sakhi_esp32_firmware/sakhi_esp32_firmware.ino</span>.
           </p>
         </div>
       </div>
